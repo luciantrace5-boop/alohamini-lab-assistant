@@ -190,3 +190,13 @@ media/captures/
 scripts/_pi_set_login_password.sh
 # Retained in the local source snapshot; review before adding team CI.
 /.github/workflows/
+
+# Personal offline vision environment, model weights and evaluation data.
+.venv-vision/
+/models/
+/photos/
+/annotations/
+/previews/
+/preflight*.json
+/predictions*.json
+/labels*.json

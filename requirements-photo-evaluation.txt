@@ -1,0 +1,2 @@
+# Optional offline annotation importer; version verified locally on 2026-10-14.
+Pillow==12.2.0

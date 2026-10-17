@@ -1,0 +1,7 @@
+# Install only in a separate photo-evaluation environment, not the deployed robot.
+# torch/torchvision must match each other and the chosen CPU/CUDA installation.
+-r requirements-photo-evaluation.txt
+torch>=2.6
+torchvision>=0.21
+transformers==4.57.1
+safetensors>=0.4.3
