@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "joint": "shoulder_lift",
+  "source_csv": "/mnt/sda2/embodied_intelligence/AlohaMini_7-20_deployable_project/lerobot_alohamini_lite/gravity_identification/shoulder_lift_observation_workspace_20260908_153355.csv",
+  "curves": 64,
+  "context_joint_indices": [
+    1,
+    2,
+    3
+  ],
+  "context_scales_deg": [
+    20.0,
+    25.0,
+    25.0
+  ],
+  "cross_validation": [
+    {
+      "held_out_pose": 0,
+      "samples": 8,
+      "mae_deg": 1.0220514976731359,
+      "p90_abs_error_deg": 1.6799767147940565,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.5292906320918676
+    },
+    {
+      "held_out_pose": 1,
+      "samples": 8,
+      "mae_deg": 0.3906709588815639,
+      "p90_abs_error_deg": 0.7162121456303209,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.3814206030468195
+    },
+    {
+      "held_out_pose": 2,
+      "samples": 8,
+      "mae_deg": 0.30986277937427853,
+      "p90_abs_error_deg": 0.5494407421808755,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.3621918200278629
+    },
+    {
+      "held_out_pose": 3,
+      "samples": 8,
+      "mae_deg": 0.3054156170534098,
+      "p90_abs_error_deg": 0.5319003052020658,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2763262835930589
+    },
+    {
+      "held_out_pose": 4,
+      "samples": 8,
+      "mae_deg": 0.3474024021169291,
+      "p90_abs_error_deg": 0.7269255996590931,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.296713623518897
+    },
+    {
+      "held_out_pose": 5,
+      "samples": 8,
+      "mae_deg": 0.20342545954864888,
+      "p90_abs_error_deg": 0.36164124135619025,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2084434638169337
+    },
+    {
+      "held_out_pose": 6,
+      "samples": 8,
+      "mae_deg": 0.2918431238219088,
+      "p90_abs_error_deg": 0.5277032628776829,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.352664908724119
+    },
+    {
+      "held_out_pose": 7,
+      "samples": 8,
+      "mae_deg": 0.512457778311246,
+      "p90_abs_error_deg": 1.207238033139045,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.3935115352253256
+    },
+    {
+      "held_out_pose": 8,
+      "samples": 8,
+      "mae_deg": 0.2919149054830506,
+      "p90_abs_error_deg": 0.4551490042104849,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2383017921737514
+    },
+    {
+      "held_out_pose": 9,
+      "samples": 8,
+      "mae_deg": 0.21707125785901596,
+      "p90_abs_error_deg": 0.33539121243040515,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2127189984623121
+    },
+    {
+      "held_out_pose": 10,
+      "samples": 8,
+      "mae_deg": 0.5448237225101255,
+      "p90_abs_error_deg": 0.8504959235030508,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.4651467054028524
+    },
+    {
+      "held_out_pose": 11,
+      "samples": 8,
+      "mae_deg": 0.3398200346699334,
+      "p90_abs_error_deg": 0.7129362782618486,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.3286498268145595
+    },
+    {
+      "held_out_pose": 12,
+      "samples": 8,
+      "mae_deg": 0.2892735131795942,
+      "p90_abs_error_deg": 0.5394763750816652,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.4221782393095974
+    },
+    {
+      "held_out_pose": 13,
+      "samples": 8,
+      "mae_deg": 0.3758490491102141,
+      "p90_abs_error_deg": 0.5863765018648344,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.4826931316579122
+    },
+    {
+      "held_out_pose": 14,
+      "samples": 8,
+      "mae_deg": 0.24535487568615533,
+      "p90_abs_error_deg": 0.49127603154535726,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.3093291534620533
+    },
+    {
+      "held_out_pose": 15,
+      "samples": 8,
+      "mae_deg": 0.24036862205577622,
+      "p90_abs_error_deg": 0.44170690819287967,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2523349459910507
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "purpose": "id4_safe_subset_for_wrist_factorial",
+  "units": "deg",
+  "coverage_note": "first 10 poses; ID4 clamped for ±3 baseline and Δ≤4 factorial",
+  "poses": [
+    {
+      "id2_deg": 20.0,
+      "id3_deg": -45.0,
+      "id4_deg": -82.13186813186813
+    },
+    {
+      "id2_deg": 20.0,
+      "id3_deg": -20.0,
+      "id4_deg": -60.0
+    },
+    {
+      "id2_deg": 20.0,
+      "id3_deg": 0.0,
+      "id4_deg": -30.0
+    },
+    {
+      "id2_deg": 20.0,
+      "id3_deg": 15.0,
+      "id4_deg": 0.0
+    },
+    {
+      "id2_deg": 45.0,
+      "id3_deg": -20.0,
+      "id4_deg": -30.0
+    },
+    {
+      "id2_deg": 45.0,
+      "id3_deg": 0.0,
+      "id4_deg": 0.0
+    },
+    {
+      "id2_deg": 45.0,
+      "id3_deg": 15.0,
+      "id4_deg": -82.13186813186813
+    },
+    {
+      "id2_deg": 45.0,
+      "id3_deg": -45.0,
+      "id4_deg": -60.0
+    },
+    {
+      "id2_deg": 70.0,
+      "id3_deg": 0.0,
+      "id4_deg": -82.13186813186813
+    },
+    {
+      "id2_deg": 70.0,
+      "id3_deg": 15.0,
+      "id4_deg": -60.0
+    }
+  ]
+}

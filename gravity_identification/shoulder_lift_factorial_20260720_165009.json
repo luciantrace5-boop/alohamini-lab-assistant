@@ -1,0 +1,27 @@
+{
+  "mode": "factorial",
+  "joint": "shoulder_lift",
+  "created": "2026-07-20T17:09:03",
+  "pose_count": 3,
+  "baseline_offsets_deg": [
+    -5.0,
+    0.0,
+    5.0
+  ],
+  "command_deltas_deg": [
+    0.5,
+    1.0,
+    2.0,
+    3.0,
+    5.0
+  ],
+  "preload_deg": 3.0,
+  "approach_step_deg": 1.0,
+  "samples": 90,
+  "factors": [
+    "initial_actual_joint_angle",
+    "commanded_goal_delta",
+    "all_other_joint_actual_and_goal_angles",
+    "approach_direction_hysteresis_state"
+  ]
+}

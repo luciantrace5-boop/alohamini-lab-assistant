@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "joint": "elbow_flex",
+  "source_csv": "/home/netsama/lerobot_alohamini_lite/gravity_identification/elbow_flex_factorial_auto_20261013_210949.csv",
+  "curves": 40,
+  "context_joint_indices": [
+    1,
+    2,
+    3
+  ],
+  "context_scales_deg": [
+    20.0,
+    25.0,
+    25.0
+  ],
+  "cross_validation": [
+    {
+      "held_out_pose": 0,
+      "samples": 12,
+      "mae_deg": 0.20317551948848211,
+      "p90_abs_error_deg": 0.36370641572888784,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.5212246784048116
+    },
+    {
+      "held_out_pose": 1,
+      "samples": 12,
+      "mae_deg": 0.16218750164606935,
+      "p90_abs_error_deg": 0.30760177208647393,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.3548387728531426
+    },
+    {
+      "held_out_pose": 2,
+      "samples": 12,
+      "mae_deg": 0.19119631374363225,
+      "p90_abs_error_deg": 0.3741215439744591,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2100505817840133
+    },
+    {
+      "held_out_pose": 3,
+      "samples": 12,
+      "mae_deg": 0.12307197348144754,
+      "p90_abs_error_deg": 0.21941961904975252,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2130605490324224
+    },
+    {
+      "held_out_pose": 4,
+      "samples": 12,
+      "mae_deg": 0.13941854992069988,
+      "p90_abs_error_deg": 0.21167311419827695,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2731792413883554
+    },
+    {
+      "held_out_pose": 5,
+      "samples": 12,
+      "mae_deg": 0.1623486830054855,
+      "p90_abs_error_deg": 0.22077949182473938,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.1996568310915037
+    },
+    {
+      "held_out_pose": 6,
+      "samples": 12,
+      "mae_deg": 0.1273575960675779,
+      "p90_abs_error_deg": 0.22406238729123298,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.2712915356512062
+    },
+    {
+      "held_out_pose": 7,
+      "samples": 12,
+      "mae_deg": 0.16780352243470928,
+      "p90_abs_error_deg": 0.36651205883963556,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.4293818635099003
+    },
+    {
+      "held_out_pose": 8,
+      "samples": 12,
+      "mae_deg": 0.11213285024052945,
+      "p90_abs_error_deg": 0.19770162087134813,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.1671077905941942
+    },
+    {
+      "held_out_pose": 9,
+      "samples": 12,
+      "mae_deg": 0.10568256042957026,
+      "p90_abs_error_deg": 0.18259023947818573,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 1.1697344491213517
+    }
+  ]
+}

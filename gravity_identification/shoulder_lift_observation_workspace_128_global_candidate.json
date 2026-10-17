@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "format": "experimental_global_trig_forward",
+  "source_csv": "/mnt/sda2/embodied_intelligence/AlohaMini_7-20_deployable_project/lerobot_alohamini_lite/gravity_identification/shoulder_lift_observation_workspace_20260908_153355.csv",
+  "samples": 128,
+  "ridge": 0.03,
+  "runtime_installation": "not installed; offline validation candidate only",
+  "leave_one_pose_out": [
+    {
+      "held_out_pose": 0,
+      "samples": 8,
+      "mae_deg": 0.7487563485996621,
+      "p90_abs_error_deg": 1.45964099828081
+    },
+    {
+      "held_out_pose": 1,
+      "samples": 8,
+      "mae_deg": 0.34977631257410535,
+      "p90_abs_error_deg": 0.575405321335495
+    },
+    {
+      "held_out_pose": 2,
+      "samples": 8,
+      "mae_deg": 0.360240314466244,
+      "p90_abs_error_deg": 0.47501881162724313
+    },
+    {
+      "held_out_pose": 3,
+      "samples": 8,
+      "mae_deg": 0.365241110536497,
+      "p90_abs_error_deg": 0.5788666228195988
+    },
+    {
+      "held_out_pose": 4,
+      "samples": 8,
+      "mae_deg": 0.2925735733472372,
+      "p90_abs_error_deg": 0.4354208515821024
+    },
+    {
+      "held_out_pose": 5,
+      "samples": 8,
+      "mae_deg": 0.25070597749904,
+      "p90_abs_error_deg": 0.486513000043888
+    },
+    {
+      "held_out_pose": 6,
+      "samples": 8,
+      "mae_deg": 0.5732081676809465,
+      "p90_abs_error_deg": 0.8067922029938226
+    },
+    {
+      "held_out_pose": 7,
+      "samples": 8,
+      "mae_deg": 0.5268441393777095,
+      "p90_abs_error_deg": 0.7677158313176174
+    },
+    {
+      "held_out_pose": 8,
+      "samples": 8,
+      "mae_deg": 0.3693873537509042,
+      "p90_abs_error_deg": 0.4957613370952418
+    },
+    {
+      "held_out_pose": 9,
+      "samples": 8,
+      "mae_deg": 0.3887420846278517,
+      "p90_abs_error_deg": 0.515308092875129
+    },
+    {
+      "held_out_pose": 10,
+      "samples": 8,
+      "mae_deg": 0.2648884354385871,
+      "p90_abs_error_deg": 0.4399801002132667
+    },
+    {
+      "held_out_pose": 11,
+      "samples": 8,
+      "mae_deg": 0.351337176223602,
+      "p90_abs_error_deg": 0.5324357868763887
+    },
+    {
+      "held_out_pose": 12,
+      "samples": 8,
+      "mae_deg": 0.5615933764470836,
+      "p90_abs_error_deg": 0.8611384508396812
+    },
+    {
+      "held_out_pose": 13,
+      "samples": 8,
+      "mae_deg": 0.2621171625015303,
+      "p90_abs_error_deg": 0.5363844876503179
+    },
+    {
+      "held_out_pose": 14,
+      "samples": 8,
+      "mae_deg": 0.24820654068969755,
+      "p90_abs_error_deg": 0.518604432441342
+    },
+    {
+      "held_out_pose": 15,
+      "samples": 8,
+      "mae_deg": 0.2259464872243008,
+      "p90_abs_error_deg": 0.5250456690373747
+    }
+  ]
+}

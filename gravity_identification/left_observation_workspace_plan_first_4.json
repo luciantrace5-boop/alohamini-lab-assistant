@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "purpose": "left_camera_observation_workspace_gravity_identification",
+  "units": "deg",
+  "coverage_note": "20 representative poses; not the 80-pose full cartesian product.",
+  "poses": [
+    {
+      "id2_deg": 20,
+      "id3_deg": -45,
+      "id4_deg": -90
+    },
+    {
+      "id2_deg": 20,
+      "id3_deg": -20,
+      "id4_deg": -60
+    },
+    {
+      "id2_deg": 20,
+      "id3_deg": 0,
+      "id4_deg": -30
+    },
+    {
+      "id2_deg": 20,
+      "id3_deg": 15,
+      "id4_deg": 0
+    }
+  ]
+}

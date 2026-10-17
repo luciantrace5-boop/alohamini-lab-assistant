@@ -1,0 +1,27 @@
+{
+  "mode": "factorial",
+  "joint": "wrist_flex",
+  "created": "2026-10-13T21:55:45",
+  "pose_count": 10,
+  "pose_index_offset": 0,
+  "pose_plan": "gravity_identification/_auto_pose_plan_10_id4safe.json",
+  "pose_tolerance_deg": 8.0,
+  "baseline_offsets_deg": [
+    -2.0,
+    2.0
+  ],
+  "command_deltas_deg": [
+    1.0,
+    2.0,
+    3.0
+  ],
+  "preload_deg": 2.0,
+  "approach_step_deg": 1.0,
+  "samples": 120,
+  "factors": [
+    "initial_actual_joint_angle",
+    "commanded_goal_delta",
+    "all_other_joint_actual_and_goal_angles",
+    "approach_direction_hysteresis_state"
+  ]
+}

@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-09-03T07:55:55.725470+00:00",
+  "port": "/dev/ttyACM0",
+  "joint_order": [
+    "arm_left_shoulder_pan",
+    "arm_left_shoulder_lift",
+    "arm_left_elbow_flex",
+    "arm_left_wrist_flex",
+    "arm_left_wrist_roll",
+    "arm_left_wrist_yaw",
+    "arm_left_gripper"
+  ],
+  "calibration_hard_limits_deg": {
+    "arm_left_shoulder_pan": {
+      "min_deg": -116.75,
+      "max_deg": 97.14
+    },
+    "arm_left_shoulder_lift": {
+      "min_deg": -102.77,
+      "max_deg": 108.66
+    },
+    "arm_left_elbow_flex": {
+      "min_deg": -106.55,
+      "max_deg": 88.35
+    },
+    "arm_left_wrist_flex": {
+      "min_deg": -92.13,
+      "max_deg": 93.8
+    },
+    "arm_left_wrist_roll": {
+      "min_deg": -179.78,
+      "max_deg": 179.87
+    },
+    "arm_left_wrist_yaw": {
+      "min_deg": -91.69,
+      "max_deg": 89.93
+    },
+    "arm_left_gripper": {
+      "min_deg": -179.96,
+      "max_deg": 180.04
+    }
+  },
+  "taught_joint_envelope_deg": {
+    "arm_left_shoulder_pan": {
+      "min_deg": -89.85,
+      "max_deg": 21.1
+    },
+    "arm_left_shoulder_lift": {
+      "min_deg": 107.16,
+      "max_deg": 107.69
+    },
+    "arm_left_elbow_flex": {
+      "min_deg": -31.91,
+      "max_deg": -3.34
+    },
+    "arm_left_wrist_flex": {
+      "min_deg": -92.22,
+      "max_deg": -91.6
+    },
+    "arm_left_wrist_roll": {
+      "min_deg": 2.64,
+      "max_deg": 2.73
+    },
+    "arm_left_wrist_yaw": {
+      "min_deg": -0.18,
+      "max_deg": 0.35
+    },
+    "arm_left_gripper": {
+      "min_deg": -17.67,
+      "max_deg": -17.58
+    }
+  },
+  "taught_safe_poses": [
+    {
+      "name": "home",
+      "joint_degrees": {
+        "arm_left_shoulder_pan": -0.7,
+        "arm_left_shoulder_lift": 107.16,
+        "arm_left_elbow_flex": -29.01,
+        "arm_left_wrist_flex": -91.6,
+        "arm_left_wrist_roll": 2.73,
+        "arm_left_wrist_yaw": 0.35,
+        "arm_left_gripper": -17.58
+      }
+    },
+    {
+      "name": "left_clear",
+      "joint_degrees": {
+        "arm_left_shoulder_pan": -89.85,
+        "arm_left_shoulder_lift": 107.69,
+        "arm_left_elbow_flex": -3.34,
+        "arm_left_wrist_flex": -91.6,
+        "arm_left_wrist_roll": 2.64,
+        "arm_left_wrist_yaw": 0.35,
+        "arm_left_gripper": -17.67
+      }
+    },
+    {
+      "name": "right_clear",
+      "joint_degrees": {
+        "arm_left_shoulder_pan": 21.1,
+        "arm_left_shoulder_lift": 107.52,
+        "arm_left_elbow_flex": -31.91,
+        "arm_left_wrist_flex": -92.22,
+        "arm_left_wrist_roll": 2.73,
+        "arm_left_wrist_yaw": -0.18,
+        "arm_left_gripper": -17.67
+      }
+    }
+  ],
+  "warning": "逐关节最小/最大值仅是第一层限位；不同安全姿态的角度不能任意组合，自动规划仍须检查整姿态碰撞。"
+}

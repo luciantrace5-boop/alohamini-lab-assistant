@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "purpose": "left_camera_observation_workspace_gravity_identification",
+  "units": "deg",
+  "coverage_note": "20 representative poses; highest ID2 bin is +107 deg because calibrated upper limit is +108.66 deg; not the 80-pose full cartesian product. | auto subset first 10",
+  "poses": [
+    {
+      "id2_deg": 20,
+      "id3_deg": -45,
+      "id4_deg": -90
+    },
+    {
+      "id2_deg": 20,
+      "id3_deg": -20,
+      "id4_deg": -60
+    },
+    {
+      "id2_deg": 20,
+      "id3_deg": 0,
+      "id4_deg": -30
+    },
+    {
+      "id2_deg": 20,
+      "id3_deg": 15,
+      "id4_deg": 0
+    },
+    {
+      "id2_deg": 45,
+      "id3_deg": -20,
+      "id4_deg": -30
+    },
+    {
+      "id2_deg": 45,
+      "id3_deg": 0,
+      "id4_deg": 0
+    },
+    {
+      "id2_deg": 45,
+      "id3_deg": 15,
+      "id4_deg": -90
+    },
+    {
+      "id2_deg": 45,
+      "id3_deg": -45,
+      "id4_deg": -60
+    },
+    {
+      "id2_deg": 70,
+      "id3_deg": 0,
+      "id4_deg": -90
+    },
+    {
+      "id2_deg": 70,
+      "id3_deg": 15,
+      "id4_deg": -60
+    }
+  ]
+}

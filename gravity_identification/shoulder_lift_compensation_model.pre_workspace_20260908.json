@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "joint": "shoulder_lift",
+  "source_csv": "\\\\wsl.localhost\\Ubuntu-22.04\\home\\lenovo\\lerobot_alohamini_lite\\gravity_identification\\shoulder_lift_factorial_20260720_165009.csv",
+  "curves": 18,
+  "context_joint_indices": [
+    1,
+    2,
+    3
+  ],
+  "context_scales_deg": [
+    20.0,
+    25.0,
+    25.0
+  ],
+  "cross_validation": [
+    {
+      "held_out_pose": 0,
+      "samples": 30,
+      "mae_deg": 0.5829428184058342,
+      "p90_abs_error_deg": 1.3044402931377053,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 2.0965446802112684
+    },
+    {
+      "held_out_pose": 1,
+      "samples": 30,
+      "mae_deg": 0.3440624328476049,
+      "p90_abs_error_deg": 0.6975699505304318,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 2.05335101217326
+    },
+    {
+      "held_out_pose": 2,
+      "samples": 30,
+      "mae_deg": 0.49169511618076717,
+      "p90_abs_error_deg": 0.9654098176323084,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 2.0345525248024177
+    }
+  ]
+}

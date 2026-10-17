@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "joint": "elbow_flex",
+  "source_csv": "/home/netsama/lerobot_alohamini_lite/gravity_identification/elbow_flex_id2limit_probe.csv",
+  "curves": 8,
+  "context_joint_indices": [
+    1,
+    2,
+    3
+  ],
+  "context_scales_deg": [
+    20.0,
+    25.0,
+    25.0
+  ],
+  "cross_validation": [
+    {
+      "held_out_pose": 0,
+      "samples": 10,
+      "mae_deg": 0.32555793005005024,
+      "p90_abs_error_deg": 0.784216956092776,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 0.38334525222050153
+    },
+    {
+      "held_out_pose": 1,
+      "samples": 10,
+      "mae_deg": 0.09603354849473993,
+      "p90_abs_error_deg": 0.167035497954653,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 0.37804286232210216
+    },
+    {
+      "held_out_pose": 2,
+      "samples": 10,
+      "mae_deg": 0.12480464730747506,
+      "p90_abs_error_deg": 0.2459245475530215,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 0.38328
+    },
+    {
+      "held_out_pose": 3,
+      "samples": 10,
+      "mae_deg": 0.2792601978815264,
+      "p90_abs_error_deg": 0.6812612846352795,
+      "sign_accuracy": 1.0,
+      "nearest_context_distance_median": 0.3903200000000001
+    }
+  ]
+}
