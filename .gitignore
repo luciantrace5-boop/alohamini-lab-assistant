@@ -168,6 +168,8 @@ wandb/
 data/*
 !data/lab_photos/
 !data/lab_photos/**
+!data/instrument_photos/
+!data/instrument_photos/**
 outputs/
 
 # Translations
