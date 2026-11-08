@@ -181,6 +181,10 @@ class GroundingDinoDetector:
         finally:
             image.close()
 
+    def detect_on_image(self, image: Any, prompt: str) -> list[dict[str, Any]]:
+        """Score one prompt on an in-memory image; no re-decoding for already-cropped frames."""
+        return self._detect_prompt(image, prompt, Photo("memory", b"", "", image.width, image.height))
+
 
 def run_photos(photos: list[Photo], detector: Any, *, target: str = TARGET) -> dict[str, Any]:
     rows, durations = [], []
