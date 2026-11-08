@@ -13,8 +13,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from typing import Any
 
 NEGATIVE_CLASS = "not_an_instrument"
+CACHE_VERSION = 1
 
 
 def class_of(folder: str) -> str:
@@ -66,6 +68,58 @@ def embed(model, processor, torch, paths: list[Path], device: str):
         with Image.open(path) as handle:
             images.append(handle.convert("RGB"))
     return embed_images(model, processor, torch, images, device)
+
+
+def reference_fingerprint(items: list[dict], model_dir: Path, prototype_mode: str, pad: float) -> tuple[dict, str]:
+    """参考图清单 + 模型 + 取景方式共同决定缓存是否仍然有效。"""
+    manifest: dict[str, Any] = {
+        "version": CACHE_VERSION,
+        "model": str(Path(model_dir).resolve()),
+        "prototype_mode": prototype_mode,
+        "pad": round(float(pad), 4),
+        "samples": [],
+    }
+    for item in items:
+        manifest["samples"].append({
+            "path": str(item["path"].resolve()),
+            "class": item["class"],
+            "sha256": hashlib.sha256(item["path"].read_bytes()).hexdigest(),
+        })
+    digest = hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return manifest, digest
+
+
+def cache_file(cache_dir: Path, digest: str) -> Path:
+    return Path(cache_dir) / ("prototypes-%s.npz" % digest[:12])
+
+
+def load_prototype_cache(cache_dir: Path, digest: str) -> tuple[Any, list[str]] | None:
+    """命中时返回 (归一化特征, 类别名列表)；指纹不符或文件损坏时返回 None。"""
+    path = cache_file(cache_dir, digest)
+    if not path.is_file():
+        return None
+    import numpy as np
+
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            if str(data["digest"]) != digest:
+                return None
+            return data["embeddings"].astype(np.float32), [str(name) for name in data["names"]]
+    except (OSError, ValueError, KeyError):
+        # 缓存只是加速手段，任何时候坏了都应该回退到重新计算。
+        return None
+
+
+def save_prototype_cache(cache_dir: Path, digest: str, embeddings: Any, names: list[str]) -> Path:
+    import numpy as np
+
+    path = cache_file(cache_dir, digest)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    array = embeddings.detach().cpu().numpy() if hasattr(embeddings, "detach") else np.asarray(embeddings)
+    np.savez(path, digest=np.array(digest), embeddings=np.asarray(array, dtype=np.float32), names=np.array(names))
+    return path
 
 
 def main(argv: list[str] | None = None) -> int:

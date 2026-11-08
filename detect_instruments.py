@@ -122,6 +122,11 @@ class GroundingDinoDetector:
         self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
             location, local_files_only=True, trust_remote_code=False, use_safetensors=True,
         ).to(device).eval()
+        # The score keyword moved between transformers releases: 4.x uses
+        # box_threshold, 5.x renamed it to threshold. Pick whichever exists.
+        import inspect
+        parameters = inspect.signature(self.processor.post_process_grounded_object_detection).parameters
+        self._score_kw = "threshold" if "threshold" in parameters else "box_threshold"
         self.calls = 0
 
     def detect(self, photo: Photo) -> list[dict[str, Any]]:
@@ -144,11 +149,12 @@ class GroundingDinoDetector:
             outputs = self.model(**inputs)
         self.calls += 1
         result = self.processor.post_process_grounded_object_detection(
-            outputs, inputs.input_ids, threshold=self.threshold, text_threshold=0.25,
-            target_sizes=[(photo.height, photo.width)],
+            outputs, inputs.input_ids, **{self._score_kw: self.threshold, "text_threshold": 0.25,
+                                          "target_sizes": [(photo.height, photo.width)]},
         )[0]
         boxes, scores = result["boxes"].tolist(), result["scores"].tolist()
-        labels = result["text_labels"]
+        # Older releases call the field labels, newer ones text_labels.
+        labels = result["text_labels"] if "text_labels" in result else result["labels"]
         # transformers 5.x keeps one empty label when no box survives the threshold.
         if not boxes:
             return []

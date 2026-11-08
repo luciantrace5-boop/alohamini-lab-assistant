@@ -13,7 +13,14 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from detect_instruments import CONFIG_PATH, GroundingDinoDetector, load_photos, load_targets
-from knn_instruments import NEGATIVE_CLASS, collect, embed_images
+from knn_instruments import (
+    NEGATIVE_CLASS,
+    collect,
+    embed_images,
+    load_prototype_cache,
+    reference_fingerprint,
+    save_prototype_cache,
+)
 
 
 def iou(box: list[float], other: list[float]) -> float:
@@ -80,6 +87,109 @@ def crop_reference(image: Image.Image, candidates: list[dict], pad: float) -> Im
     return crop_with_padding(image, best["bbox_px"], pad)
 
 
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+
+
+class InstrumentClassifier:
+    """两阶段分类器：模型和参考特征只初始化一次，之后可反复处理单帧。"""
+
+    def __init__(self, *, instruments: Path, model_dir: Path, detector_model_dir: Path,
+                 negatives: Path | None = None, device: str = "cpu", threshold: float = 0.15,
+                 k: int = 3, nms_iou: float = 0.5, min_area: float = 0.02, max_area: float = 0.9,
+                 pad: float = 0.08, prototype_mode: str = "whole",
+                 cache_dir: Path | None = DEFAULT_CACHE_DIR, prototype_dir: Path | None = None):
+        self.device = device
+        self.k = k
+        self.nms_iou = nms_iou
+        self.min_area = min_area
+        self.max_area = max_area
+        self.pad = pad
+        self.prototype_mode = prototype_mode
+        self.items, self.problems = collect(instruments)
+        if negatives:
+            for path in sorted(p for p in negatives.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"}):
+                self.items.append({"path": path, "class": NEGATIVE_CLASS, "unit": NEGATIVE_CLASS})
+        if not self.items:
+            raise ValueError("no reference photos found")
+
+        import torch
+        from transformers import AutoImageProcessor, AutoModel
+
+        self.torch = torch
+        self.processor = AutoImageProcessor.from_pretrained(str(model_dir), local_files_only=True)
+        self.model = AutoModel.from_pretrained(str(model_dir), local_files_only=True).to(device).eval()
+        self.detector = GroundingDinoDetector(detector_model_dir, device=device, threshold=threshold)
+
+        classes = load_targets(CONFIG_PATH)
+        self.combined = " ".join(p for prompts in classes.values() for p in prompts)
+
+        # 参考图只编码一次；指纹不变时下次启动直接读缓存。
+        manifest, digest = reference_fingerprint(self.items, model_dir, prototype_mode, pad)
+        cached = load_prototype_cache(cache_dir, digest) if cache_dir else None
+        if cached is None:
+            embeddings, names = self._build_prototypes(prototype_dir)
+            self.cache_hit = False
+            if cache_dir:
+                save_prototype_cache(cache_dir, digest, embeddings, names)
+        else:
+            embeddings, names = cached
+            self.cache_hit = True
+        self.prototype_names = names
+        self.prototypes = torch.as_tensor(embeddings, dtype=torch.float32).to(device)
+
+    def _build_prototypes(self, prototype_dir: Path | None) -> tuple:
+        images = []
+        if prototype_dir:
+            prototype_dir.mkdir(parents=True, exist_ok=False)
+        for item in self.items:
+            with Image.open(item["path"]) as source:
+                image = source.convert("RGB")
+            crops = []
+            if self.prototype_mode == "crop":
+                candidates = self.detector.detect_on_image(image, self.combined)
+                crops = nms(filter_by_area(candidates, image.width, image.height,
+                                           self.min_area, self.max_area), self.nms_iou)
+            # copy()：没有检测框时 crop_reference 返回整图，先分离再关闭原图。
+            prototype = crop_reference(image, crops, self.pad).copy()
+            image.close()
+            images.append(prototype)
+            if prototype_dir:
+                prototype.save(prototype_dir / ("%03d_%s.jpg" % (len(images), item["class"])))
+        return embed_images(self.model, self.processor, self.torch, images, self.device), \
+            [item["class"] for item in self.items]
+
+    def predict(self, image: Image.Image) -> list[dict]:
+        candidates = self.detector.detect_on_image(image, self.combined)
+        candidates = nms(filter_by_area(candidates, image.width, image.height,
+                                        self.min_area, self.max_area), self.nms_iou)
+        crops = [crop_with_padding(image, candidate["bbox_px"], self.pad) for candidate in candidates]
+        if not crops:
+            return []
+        features = embed_images(self.model, self.processor, self.torch, crops, self.device)
+        detections = []
+        for index, candidate in enumerate(candidates, 1):
+            similarity = features[index - 1] @ self.prototypes.T
+            predicted, score = vote(similarity.tolist(), self.prototype_names, self.k)
+            negative_similarity = max(
+                (float(similarity[j]) for j in range(len(self.items)) if self.prototype_names[j] == NEGATIVE_CLASS),
+                default=None,
+            )
+            detections.append({
+                "n": index,
+                "detector_score": round(candidate["confidence"], 4),
+                "bbox_px": [round(v) for v in candidate["bbox_px"]],
+                "predicted": predicted,
+                "similarity": score,
+                "negative_similarity": round(negative_similarity, 4) if negative_similarity is not None else None,
+                "is_instrument": negative_similarity is None or score > negative_similarity,
+            })
+        return detections
+
+    @property
+    def class_count(self) -> int:
+        return len(set(self.prototype_names))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Detect boxes then classify each crop with SigLIP kNN")
     parser.add_argument("photos", type=Path)
@@ -99,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--preview-dir", type=Path)
     parser.add_argument("--prototype-dir", type=Path, help="optional dump of the prototype crops")
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR,
+                        help="参考图特征缓存目录；默认 .cache/")
+    parser.add_argument("--no-cache", action="store_true", help="禁用参考图特征缓存")
     args = parser.parse_args(argv)
     if args.output.exists():
         parser.exit(2, "output already exists\n")
@@ -107,43 +220,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.prototype_dir and args.prototype_dir.exists():
         parser.exit(2, "prototype dir already exists\n")
 
-    classes = load_targets(CONFIG_PATH)
-    combined = " ".join(p for prompts in classes.values() for p in prompts)
-
-    items, problems = collect(args.instruments)
-    if args.negatives:
-        for path in sorted(p for p in args.negatives.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"}):
-            items.append({"path": path, "class": NEGATIVE_CLASS, "unit": NEGATIVE_CLASS})
-    if not items:
-        parser.exit(2, "no reference photos found\n")
-
-    import torch
-    from transformers import AutoImageProcessor, AutoModel
-
-    processor = AutoImageProcessor.from_pretrained(str(args.model_dir), local_files_only=True)
-    model = AutoModel.from_pretrained(str(args.model_dir), local_files_only=True).to(args.device).eval()
-    detector = GroundingDinoDetector(args.detector_model_dir, device=args.device, threshold=args.threshold)
-
-    prototype_images, prototype_names = [], []
-    if args.prototype_dir:
-        args.prototype_dir.mkdir(parents=True, exist_ok=False)
-    for item in items:
-        with Image.open(item["path"]) as source:
-            image = source.convert("RGB")
-        if args.prototype_mode == "crop":
-            candidates = detector.detect_on_image(image, combined)
-            crops = nms(filter_by_area(candidates, image.width, image.height, args.min_area, args.max_area), args.nms_iou)
-        else:
-            crops = []
-        # copy(): without a detection the whole image is returned, so detach it before closing.
-        prototype = crop_reference(image, crops, args.pad).copy()
-        image.close()
-        prototype_images.append(prototype)
-        prototype_names.append(item["class"])
-        if args.prototype_dir:
-            prototype.save(args.prototype_dir / ("%03d_%s.jpg" % (len(prototype_names), item["class"])))
-
-    prototypes = embed_images(model, processor, torch, prototype_images, args.device)
+    classifier = InstrumentClassifier(
+        instruments=args.instruments, negatives=args.negatives, model_dir=args.model_dir,
+        detector_model_dir=args.detector_model_dir, device=args.device, threshold=args.threshold,
+        k=args.k, nms_iou=args.nms_iou, min_area=args.min_area, max_area=args.max_area,
+        pad=args.pad, prototype_mode=args.prototype_mode,
+        cache_dir=None if args.no_cache else args.cache_dir, prototype_dir=args.prototype_dir,
+    )
+    print("prototypes %d  classes %d  cache %s" % (
+        len(classifier.items), classifier.class_count, "hit" if classifier.cache_hit else "built"))
 
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True, exist_ok=False)
@@ -153,28 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         with Image.open(BytesIO(photo.data)) as source:
             image = source.convert("RGB")
         source.close()
-        candidates = detector.detect_on_image(image, combined)
-        candidates = nms(filter_by_area(candidates, photo.width, photo.height, args.min_area, args.max_area), args.nms_iou)
-        crops = [crop_with_padding(image, candidate["bbox_px"], args.pad) for candidate in candidates]
-        features = embed_images(model, processor, torch, crops, args.device) if crops else None
-        detections = []
-        for index, candidate in enumerate(candidates):
-            similarity = features[index] @ prototypes.T
-            predicted, score = vote(similarity.tolist(), prototype_names, args.k)
-            negative_similarity = max(
-                (float(similarity[j]) for j in range(len(items)) if prototype_names[j] == NEGATIVE_CLASS),
-                default=None,
-            )
-            is_target = negative_similarity is None or score > negative_similarity
-            detections.append({
-                "n": index + 1,
-                "detector_score": round(candidate["confidence"], 4),
-                "bbox_px": [round(v) for v in candidate["bbox_px"]],
-                "predicted": predicted,
-                "similarity": score,
-                "negative_similarity": round(negative_similarity, 4) if negative_similarity is not None else None,
-                "is_instrument": is_target,
-            })
+        detections = classifier.predict(image)
         if args.preview_dir:
             draw = ImageDraw.Draw(image)
             for detection in detections:
@@ -190,11 +254,12 @@ def main(argv: list[str] | None = None) -> int:
         "scope": "offline two-stage pipeline; no annotation, no accuracy claim",
         "detector": "grounding_dino_local @ threshold %.2f" % args.threshold,
         "classifier": "siglip kNN, k=%d, %d prototypes, %d classes"
-                      % (args.k, len(items), len(set(prototype_names))),
+                      % (args.k, len(classifier.items), classifier.class_count),
         "postprocess": {"nms_iou": args.nms_iou, "min_area": args.min_area, "max_area": args.max_area},
         "prototype_mode": args.prototype_mode,
+        "prototype_cache": "disabled" if args.no_cache else ("hit" if classifier.cache_hit else "built"),
         "paid_api_calls": 0,
-        "skipped": problems,
+        "skipped": classifier.problems,
         "photos": rows,
     }
     args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=1, allow_nan=False), encoding="utf-8")
