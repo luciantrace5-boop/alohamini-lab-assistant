@@ -163,7 +163,11 @@ wandb/
 .dev/
 
 # Data folders
-data/
+# Keep the annotation sample set under version control: it is the only ground
+# truth the offline evaluation has, so it must not be ignored with the rest.
+data/*
+!data/lab_photos/
+!data/lab_photos/**
 outputs/
 
 # Translations
@@ -200,3 +204,6 @@ scripts/_pi_set_login_password.sh
 /preflight*.json
 /predictions*.json
 /labels*.json
+
+# Local knowledge-base import (lecture notes, docx archives), not part of the code repo.
+/sample/

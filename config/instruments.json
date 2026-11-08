@@ -1,0 +1,30 @@
+{
+  "示波器": [
+    "oscilloscope."
+  ],
+  "万用表": [
+    "digital multimeter."
+  ],
+  "信号发生器": [
+    "signal generator.",
+    "function generator."
+  ],
+  "光谱仪": [
+    "grating spectrometer."
+  ],
+  "直流电源": [
+    "DC power supply."
+  ],
+  "电阻箱": [
+    "resistance box."
+  ],
+  "分光计": [
+    "optical spectrometer."
+  ],
+  "光电探测器": [
+    "photodetector."
+  ],
+  "光学狭缝": [
+    "optical slit."
+  ]
+}

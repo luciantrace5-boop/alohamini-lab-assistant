@@ -18,6 +18,25 @@ from import_labelme import _image_size
 
 TARGET = "示波器"
 PROMPT = "oscilloscope."
+CONFIG_PATH = Path(__file__).resolve().parent / "config" / "instruments.json"
+
+
+def load_targets(path: Path) -> dict[str, list[str]]:
+    """Read instrument classes; each class maps to the prompts used for it."""
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(config, dict) or not config:
+        raise ValueError("instrument config must be a non-empty JSON object")
+    classes: dict[str, list[str]] = {}
+    for name, prompts in config.items():
+        if not isinstance(name, str) or not isinstance(prompts, list) or not prompts:
+            raise ValueError("invalid instrument class entry")
+        cleaned = []
+        for prompt in prompts:
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("invalid prompt for instrument class")
+            cleaned.append(prompt.strip())
+        classes[name] = cleaned
+    return classes
 
 
 @dataclass(frozen=True)
@@ -49,7 +68,7 @@ def load_photos(directory: Path) -> list[Photo]:
     return photos
 
 
-def detection_from_candidates(candidates: Any, width: int, height: int) -> dict[str, Any]:
+def detection_from_candidates(candidates: Any, width: int, height: int, *, target: str = TARGET) -> dict[str, Any]:
     """Expose all proposals; the top box is for the existing single-box scorer only."""
     if not isinstance(candidates, list):
         raise ValueError("candidates must be a list")
@@ -64,7 +83,7 @@ def detection_from_candidates(candidates: Any, width: int, height: int) -> dict[
     checked.sort(key=lambda item: item["confidence"], reverse=True)
     best = checked[0] if checked else None
     return {
-        "query": TARGET, "label": TARGET, "found": best is not None,
+        "query": target, "label": target, "found": best is not None,
         "confidence": best["confidence"] if best else 0.0,
         "bbox_px": best["bbox_px"] if best else None,
         "camera": "offline_photo", "candidates": checked,
@@ -77,8 +96,13 @@ def detection_from_candidates(candidates: Any, width: int, height: int) -> dict[
 class GroundingDinoDetector:
     """One model instance reused across photos; weights must already be local."""
 
-    def __init__(self, model_dir: Path, *, device: str = "cpu", threshold: float = 0.3):
+    def __init__(self, model_dir: Path, *, device: str = "cpu", threshold: float = 0.3,
+                 target: str = TARGET, prompts: list[str] | None = None):
         self.threshold = _number(threshold, "threshold", 0, 1)
+        self.target = target
+        self.prompts = [PROMPT] if prompts is None else list(prompts)
+        if not self.prompts:
+            raise ValueError("prompts must not be empty")
         if device not in {"cpu", "cuda"}:
             raise ValueError("device must be cpu or cuda")
         if not model_dir.is_dir():
@@ -106,9 +130,16 @@ class GroundingDinoDetector:
         with Image.open(BytesIO(photo.data)) as source:
             image = source.convert("RGB")
         try:
-            inputs = self.processor(images=image, text=PROMPT, return_tensors="pt").to(self.device)
+            candidates: list[dict[str, Any]] = []
+            for prompt in self.prompts:
+                candidates.extend(self._detect_prompt(image, prompt, photo))
         finally:
             image.close()
+        candidates.sort(key=lambda item: item["confidence"], reverse=True)
+        return candidates
+
+    def _detect_prompt(self, image: Any, prompt: str, photo: Photo) -> list[dict[str, Any]]:
+        inputs = self.processor(images=image, text=prompt, return_tensors="pt").to(self.device)
         with self.torch.inference_mode():
             outputs = self.model(**inputs)
         self.calls += 1
@@ -118,6 +149,9 @@ class GroundingDinoDetector:
         )[0]
         boxes, scores = result["boxes"].tolist(), result["scores"].tolist()
         labels = result["text_labels"]
+        # transformers 5.x keeps one empty label when no box survives the threshold.
+        if not boxes:
+            return []
         if not len(boxes) == len(scores) == len(labels):
             raise ValueError("inconsistent detector output lengths")
         candidates = []
@@ -125,30 +159,42 @@ class GroundingDinoDetector:
             if not isinstance(label, str):
                 raise ValueError("invalid detector label")
             # Empty/partial text matches are not silently renamed as oscilloscopes.
-            if label.strip().lower() != "oscilloscope":
+            # A single-class prompt cannot yield another class; only empty text is dropped.
+            if not label.strip():
                 continue
             if not isinstance(box, list) or len(box) != 4:
                 raise ValueError("invalid detector box")
             finite = [_number(v, "coordinate", -float("inf"), float("inf")) for v in box]
             # Grounding DINO can propose boxes extending beyond the image border.
             clipped = [max(0.0, min(v, bound)) for v, bound in zip(finite, (photo.width, photo.height, photo.width, photo.height))]
-            candidates.append({"bbox_px": clipped, "confidence": score})
+            candidates.append({"bbox_px": clipped, "confidence": score, "label": label.strip()})
         return candidates
 
+    def detect_prompt(self, photo: Photo, prompt: str) -> list[dict[str, Any]]:
+        """Score one explicit prompt, e.g. a combined multi-class prompt."""
+        from PIL import Image
 
-def run_photos(photos: list[Photo], detector: Any) -> dict[str, Any]:
+        with Image.open(BytesIO(photo.data)) as source:
+            image = source.convert("RGB")
+        try:
+            return self._detect_prompt(image, prompt, photo)
+        finally:
+            image.close()
+
+
+def run_photos(photos: list[Photo], detector: Any, *, target: str = TARGET) -> dict[str, Any]:
     rows, durations = [], []
     for photo in photos:
         started = time.perf_counter()
         try:
             candidates = detector.detect(photo)
         except Exception:
-            detection = {**detection_from_candidates([], photo.width, photo.height), "error": "inference_failed"}
+            detection = {**detection_from_candidates([], photo.width, photo.height, target=target), "error": "inference_failed"}
         else:
             try:
-                detection = detection_from_candidates(candidates, photo.width, photo.height)
+                detection = detection_from_candidates(candidates, photo.width, photo.height, target=target)
             except (ValueError, TypeError, OverflowError):
-                detection = {**detection_from_candidates([], photo.width, photo.height), "error": "invalid_prediction"}
+                detection = {**detection_from_candidates([], photo.width, photo.height, target=target), "error": "invalid_prediction"}
         elapsed = time.perf_counter() - started
         durations.append(elapsed)
         rows.append({
@@ -157,7 +203,7 @@ def run_photos(photos: list[Photo], detector: Any) -> dict[str, Any]:
             "inference_seconds": elapsed, "detection": detection,
         })
     return {
-        "schema_version": 1, "target": TARGET, "backend": "grounding_dino_local",
+        "schema_version": 1, "target": target, "backend": "grounding_dino_local",
         "prompt": PROMPT, "paid_api_calls": 0,
         "complete": all(not row["detection"].get("error") for row in rows),
         "results": rows,
@@ -197,10 +243,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threshold", type=float, default=0.3, help="候选阈值；不是准确率，需用验证集选择")
     parser.add_argument("--run", action="store_true", help="显式运行本地模型；否则只做照片预检")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--config", type=Path, help="instrument class config; defaults to config/instruments.json")
+    parser.add_argument("--target", default=TARGET, help="instrument class key declared in the config")
     parser.add_argument("--preview-dir", type=Path, help="可选的新目录，保存标框照片副本；仅与 --run 一起使用")
     args = parser.parse_args(argv)
     try:
         _number(args.threshold, "threshold", 0, 1)
+        config_path = args.config if args.config is not None else CONFIG_PATH
+        classes = load_targets(config_path) if config_path.exists() else {TARGET: [PROMPT]}
+        if args.target not in classes:
+            raise ValueError("unknown target; list the keys in --config")
+        prompts = classes[args.target]
         if args.output.exists():
             raise ValueError("输出已存在，请使用新文件名")
         if args.preview_dir and (not args.run or args.preview_dir.exists()):
@@ -211,13 +264,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.run:
             started = time.perf_counter()
             try:
-                detector = GroundingDinoDetector(args.model_dir, device=args.device, threshold=args.threshold)
+                detector = GroundingDinoDetector(args.model_dir, device=args.device, threshold=args.threshold,
+                                              target=args.target, prompts=prompts)
             except Exception:
                 # Do not persist provider/library exception text or arbitrary paths/secrets.
                 parser.exit(2, "模型加载失败：检查可选依赖、完整本地 safetensors 权重及设备；未回退到付费 API。\n")
             loading = time.perf_counter() - started
-            result = run_photos(photos, detector)
+            result = run_photos(photos, detector, target=args.target)
             result.update(model_load_seconds=loading, device=args.device, threshold=args.threshold,
+                          prompts=prompts,
                           model_dir=str(args.model_dir.resolve()))
         else:
             result = {"schema_version": 1, "status": "input_checked_only", "paid_api_calls": 0,

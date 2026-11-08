@@ -1,0 +1,11 @@
+{
+  "version": "5.0.0",
+  "flags": {
+    "target_absent": true
+  },
+  "shapes": [],
+  "imagePath": "cam0_lift.jpg",
+  "imageData": null,
+  "imageHeight": 480,
+  "imageWidth": 640
+}
