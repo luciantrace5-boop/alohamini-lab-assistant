@@ -170,6 +170,8 @@ data/*
 !data/lab_photos/**
 !data/instrument_photos/
 !data/instrument_photos/**
+!data/negative_photos/
+!data/negative_photos/**
 outputs/
 
 # Translations

@@ -47,6 +47,15 @@ def embed(model, processor, torch, paths: list[Path], device: str):
             inputs = processor(images=[image.convert("RGB")], return_tensors="pt").to(device)
         with torch.inference_mode():
             features = model.get_image_features(**inputs)
+        if not isinstance(features, torch.Tensor):
+            # transformers 5.x wraps image features in an output object.
+            for name in ("image_embeds", "pooler_output"):
+                value = getattr(features, name, None)
+                if isinstance(value, torch.Tensor):
+                    features = value
+                    break
+            else:
+                raise ValueError("model returned no image features")
         tensors.append(features)
     out = torch.cat(tensors).float()
     return out / out.norm(dim=-1, keepdim=True)
@@ -77,9 +86,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(2, "no photos found\n")
 
     import torch
-    from transformers import AutoModel, AutoProcessor
+    from transformers import AutoImageProcessor, AutoModel
 
-    processor = AutoProcessor.from_pretrained(str(args.model_dir), local_files_only=True)
+    # Image-only pipeline: loading the tokenizer would add a SentencePiece
+    # dependency that nothing here needs.
+    processor = AutoImageProcessor.from_pretrained(str(args.model_dir), local_files_only=True)
     model = AutoModel.from_pretrained(str(args.model_dir), local_files_only=True).to(args.device).eval()
     embeddings = embed(model, processor, torch, [item["path"] for item in items], args.device)
 
@@ -111,6 +122,21 @@ def main(argv: list[str] | None = None) -> int:
             "best_similarity": round(top.values[0].item(), 4),
         })
 
+    negative_rows = []
+    for index in negatives:
+        allowed = [j for j in range(len(items)) if j != index]
+        similarity = embeddings[allowed] @ embeddings[index]
+        take = min(args.k, len(allowed))
+        top = similarity.topk(take)
+        votes = {}
+        for score, position in zip(top.values.tolist(), top.indices.tolist()):
+            name = items[allowed[position]]["class"]
+            votes[name] = votes.get(name, 0.0) + score
+        negative_rows.append({"file": str(items[index]["path"].name),
+                              "predicted": max(votes, key=votes.get),
+                              "best_similarity": round(top.values[0].item(), 4)})
+    rejected = sum(1 for row in negative_rows if row["predicted"] == NEGATIVE_CLASS)
+
     total = len(rows)
     correct = sum(1 for row in rows if row["correct"])
     per_class, per_unit = {}, {}
@@ -139,14 +165,19 @@ def main(argv: list[str] | None = None) -> int:
         "per_class": {k: {"photos": v[0], "correct": v[1]} for k, v in per_class.items()},
         "per_unit": {k: {"photos": v[0], "correct": v[1]} for k, v in per_unit.items()},
         "confusion": confusion,
+        "negatives_evaluated": len(negative_rows),
+        "negatives_rejected": rejected,
+        "negative_rows": negative_rows,
         "skipped": problems,
         "results": rows,
     }
-    args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    (args.output).write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     print("photos %d  top1 %.1f%% (%d/%d)  k=%d  holdout_instance=%s" %
           (total, 100.0 * correct / total, correct, total, args.k, args.holdout_instance))
     for name, value in sorted(per_class.items(), key=lambda kv: -kv[1][0]):
         print("  %-24s %2d/%2d" % (name, value[1], value[0]))
+    if negative_rows:
+        print("negatives rejected %d/%d" % (rejected, len(negative_rows)))
     print("saved", args.output)
     return 0
 
