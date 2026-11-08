@@ -38,13 +38,10 @@ def collect(root: Path) -> tuple[list[dict], list[str]]:
     return files, problems
 
 
-def embed(model, processor, torch, paths: list[Path], device: str):
-    from PIL import Image
-
+def embed_images(model, processor, torch, images, device: str):
     tensors = []
-    for path in paths:
-        with Image.open(path) as image:
-            inputs = processor(images=[image.convert("RGB")], return_tensors="pt").to(device)
+    for image in images:
+        inputs = processor(images=[image], return_tensors="pt").to(device)
         with torch.inference_mode():
             features = model.get_image_features(**inputs)
         if not isinstance(features, torch.Tensor):
@@ -59,6 +56,16 @@ def embed(model, processor, torch, paths: list[Path], device: str):
         tensors.append(features)
     out = torch.cat(tensors).float()
     return out / out.norm(dim=-1, keepdim=True)
+
+
+def embed(model, processor, torch, paths: list[Path], device: str):
+    from PIL import Image
+
+    images = []
+    for path in paths:
+        with Image.open(path) as handle:
+            images.append(handle.convert("RGB"))
+    return embed_images(model, processor, torch, images, device)
 
 
 def main(argv: list[str] | None = None) -> int:
