@@ -174,15 +174,16 @@ class LabelMeImportTests(unittest.TestCase):
             importer.convert_files([], sample_kind="synthetic_fixture")
 
     def test_exif_orientation_must_be_fixed_before_annotation(self):
-        for orientation in (1, 3, 6, 8):
+        for orientation in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
             with self.subTest(orientation=orientation):
                 data = image_bytes(format="JPEG", orientation=orientation)
                 doc = annotation()
                 doc["imagePath"] = None
                 doc["imageData"] = base64.b64encode(data).decode("ascii")
                 path = self.save(doc)
-                if orientation == 1:
+                if orientation in (0, 1):
                     case = self.convert(path)["cases"][0]
+                    self.assertEqual((case["width"], case["height"]), (64, 48))
                     self.assertEqual(case["image_sha256"], hashlib.sha256(data).hexdigest())
                 else:
                     with self.assertRaises(ValueError):

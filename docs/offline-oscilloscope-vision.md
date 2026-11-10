@@ -75,6 +75,10 @@ python -X utf8 detect_instruments.py photos --model-dir /path/to/grounding-dino-
 
 ## 怎么判断效果
 
+手机导出照片的 EXIF 方向值如果为 `0`（未指定），按文件中原始像素方向读取，
+与缺少方向标记或值为 `1` 一致，不自动旋转、不改写原图。标注也使用同一坐标规则。
+方向值 `2`～`8` 仍需先固定方向再标注；其他未知值拒绝。开始标注前应确认预览方向正确。
+
 使用 [LabelMe 导入说明](labelme-import.md) 对同一组原图画人工框。标注文件与图片
 使用相同文件名主体，例如 `photo-01.json` 对应 `photo-01.png`。
 

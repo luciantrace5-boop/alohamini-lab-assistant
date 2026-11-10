@@ -154,6 +154,11 @@ class LiftAxis:
         except Exception:
             pass
 
+    def stop(self) -> None:
+        """Request zero velocity without reading position or releasing support torque."""
+        if self.enabled:
+            self._bus.write("Goal_Velocity", self.cfg.name, 0)
+
     def apply_action(self, action: Dict[str, float]) -> None:
         """
         Supports two action keys:

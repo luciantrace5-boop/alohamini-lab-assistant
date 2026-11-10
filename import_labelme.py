@@ -44,7 +44,10 @@ def _image_size(data: bytes) -> tuple[int, int]:
         with Image.open(BytesIO(data)) as image:
             if image.format not in ("JPEG", "PNG") or getattr(image, "n_frames", 1) != 1:
                 raise ValueError("只支持单帧 JPEG/PNG 照片")
-            if image.getexif().get(274, 1) != 1:
+            # Some phone exports use the nonstandard value 0 (unspecified).
+            # Use stored pixel coordinates for 0, as for a missing orientation.
+            # Never rotate pixels implicitly: labels and inference share this rule.
+            if image.getexif().get(274, 1) not in (0, 1):
                 raise ValueError("图片带旋转/翻转 EXIF；请先固定图片方向，再重新标注")
             image.load()
             return image.size

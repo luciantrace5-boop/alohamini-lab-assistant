@@ -49,6 +49,22 @@ class LeKiwiHost:
         self.zmq_context.term()
  
 
+def _stop_base_and_lift(robot) -> bool:
+    """Attempt both stops; a failed write leaves the watchdog eligible to retry."""
+    stopped = True
+    try:
+        robot.lift.stop()
+    except Exception:
+        logging.exception("Failed to request lift stop")
+        stopped = False
+    try:
+        robot.stop_base()
+    except Exception:
+        logging.exception("Failed to request base stop")
+        stopped = False
+    return stopped
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run AlohaMini LeKiwi host process")
     parser.add_argument(
@@ -115,10 +131,9 @@ def main():
             now = time.time()
             if (now - last_cmd_time > host.watchdog_timeout_ms / 1000) and not watchdog_active:
                 logging.warning(
-                    f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. Stopping the base."
+                    f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. Requesting base and lift stop."
                 )
-                watchdog_active = True
-                robot.stop_base()
+                watchdog_active = _stop_base_and_lift(robot)
 
             
             last_observation = robot.get_observation()

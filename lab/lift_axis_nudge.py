@@ -155,6 +155,8 @@ def nudge_lift_mm(
                 pass
             if time.time() - t0 > max(2.0, abs(delta_mm) / 5.0 + 3.0):
                 timed_out = True
+                report["ok"] = False
+                report["error"] = "升降等待超时，不能确认已完成目标行程"
                 break
         bus.write("Goal_Velocity", name, 0)
         time.sleep(0.1)
