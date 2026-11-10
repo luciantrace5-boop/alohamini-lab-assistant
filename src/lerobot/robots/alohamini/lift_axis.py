@@ -2,6 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Optional, Protocol
 import time
+import math
 
 class BusLike(Protocol):
     motors: Dict[str, object]
@@ -37,6 +38,7 @@ class LiftAxisConfig:
     kp_vel: float = 300              # (target speed units / mm)
     v_max: int = 1300                # Velocity limit (depends on motor)
     on_target_mm: int = 1.0          # Position tolerance (mm)
+    target_timeout_s: float = 5.0    # Maximum lifetime of one height request
     
     dir_sign: int = -1               # +1 no inversion; -1 invert direction
     step_mm: float = 2              # Step per key press (mm)
@@ -65,6 +67,9 @@ class LiftAxis:
         self._z0_deg: float = 0.0
 
         self._configured = False
+        self._target_mm: Optional[float] = None
+        self._target_deadline: Optional[float] = None
+        self._stop_pending = False
 
     def attach(self) -> None:
         if not self.enabled: return
@@ -156,8 +161,55 @@ class LiftAxis:
 
     def stop(self) -> None:
         """Request zero velocity without reading position or releasing support torque."""
+        # Invalidate first, even if the bus write fails. update() retries only zero.
+        self._target_mm = None
+        self._target_deadline = None
+        self._stop_pending = bool(self.enabled)
         if self.enabled:
             self._bus.write("Goal_Velocity", self.cfg.name, 0)
+        self._stop_pending = False
+
+    def _checked_height(self) -> float:
+        height = self.get_height_mm()
+        if not math.isfinite(height):
+            raise ValueError("Lift feedback must be finite")
+        return height
+
+    def _guard_velocity(self, velocity: float, height: float) -> int:
+        velocity = max(-self.cfg.v_max, min(self.cfg.v_max, velocity))
+        if (velocity < 0 and height <= max(self.cfg.soft_min_mm, self.cfg.descent_floor_mm)) or (
+            velocity > 0 and height >= self.cfg.soft_max_mm
+        ):
+            return 0
+        return int(self.cfg.dir_sign * velocity)
+
+    def update(self) -> None:
+        """Advance an accepted height request from the host loop, never from observations.
+
+        Deadline and stop retries require a running loop and responsive bus. This
+        is not a hardware emergency stop or a guarantee of physical arrival.
+        """
+        if not self.enabled:
+            return
+        if self._stop_pending:
+            self.stop()
+            return
+        if self._target_mm is None:
+            return
+        try:
+            if time.monotonic() >= self._target_deadline:
+                self.stop()
+                return
+            height = self._checked_height()
+            error = self._target_mm - height
+            velocity = self._guard_velocity(self.cfg.kp_vel * error, height)
+            if abs(error) <= self.cfg.on_target_mm or velocity == 0:
+                self.stop()
+                return
+            self._bus.write("Goal_Velocity", self.cfg.name, velocity)
+        except Exception:
+            self.stop()
+            raise
 
     def apply_action(self, action: Dict[str, float]) -> None:
         """
@@ -165,57 +217,38 @@ class LiftAxis:
         - f"{name}.height_mm": target height (mm)  (recommended)
         - f"{name}.vel"      : target velocity     (advanced)
         """
-        #print(f"[lift_axis.apply_action] action={action}")  # debug
-        if not self.enabled: return
+        if not self.enabled:
+            return
         key_h = f"{self.cfg.name}.height_mm"
         key_v = f"{self.cfg.name}.vel"
-        if key_h in action:
-            target_mm = float(action[key_h])
-            cur_mm = self.get_height_mm()
-            err = target_mm - cur_mm
-            if abs(err) <= self.cfg.on_target_mm:
-                v_cmd = 0
+        if key_h not in action and key_v not in action:
+            return  # Other joints must not renew the lift target's lifetime.
+        try:
+            if self._stop_pending:
+                self.stop()  # Do not accept new motion before a pending stop succeeds.
+            if key_h in action and key_v in action:
+                raise ValueError("Send either lift height or velocity, not both")
+            if key_h in action:
+                target = float(action[key_h])
+                timeout = float(self.cfg.target_timeout_s)
+                if not math.isfinite(target) or not self.cfg.soft_min_mm <= target <= self.cfg.soft_max_mm:
+                    raise ValueError("Lift target must be finite and within soft limits")
+                if not math.isfinite(timeout) or timeout <= 0:
+                    raise ValueError("Lift target timeout must be finite and positive")
+                self._target_mm = target
+                self._target_deadline = time.monotonic() + timeout
+                self.update()
             else:
-                v_cmd = self.cfg.kp_vel * err
-                if v_cmd > self.cfg.v_max:
-                    v_cmd = self.cfg.v_max
-                elif v_cmd < -self.cfg.v_max:
-                    v_cmd = -self.cfg.v_max
-            # Descent floor guard
-            if v_cmd < 0 and cur_mm <= self.cfg.descent_floor_mm:
-                print(
-                    f"[LiftAxis] Descent guard active: height {cur_mm:.1f} mm is at or below "
-                    f"the floor limit ({self.cfg.descent_floor_mm} mm). "
-                    "Downward motion blocked to prevent motor stall."
-                )
-                v_cmd = 0
-            # Soft boundary limit
-            if (cur_mm >= self.cfg.soft_max_mm and v_cmd > 0) or (
-                cur_mm <= self.cfg.soft_min_mm and v_cmd < 0
-            ):
-                v_cmd = 0
-            self._bus.write("Goal_Velocity", self.cfg.name, int(self.cfg.dir_sign * v_cmd))
-        if key_v in action:
-            # Direct velocity clears height target
-            v = int(action[key_v])
-            v = max(-self.cfg.v_max, min(self.cfg.v_max, v))
-            # Limit if already at boundary
-            try:
-                cur_mm = self.get_height_mm()
-                # Descent floor guard
-                if v < 0 and cur_mm <= self.cfg.descent_floor_mm:
-                    print(
-                        f"[LiftAxis] Descent guard active: height {cur_mm:.1f} mm is at or below "
-                        f"the floor limit ({self.cfg.descent_floor_mm} mm). "
-                        "Downward motion blocked to prevent motor stall."
-                    )
-                    v = 0
-                elif (cur_mm >= self.cfg.soft_max_mm and v > 0) or (cur_mm <= self.cfg.soft_min_mm and v < 0):
-                    v = 0
-            except Exception:
-                pass
-            self._bus.write("Goal_Velocity", self.cfg.name, v * self.cfg.dir_sign)
-        
-        # ticks = int(self._bus.read("Present_Position", self.cfg.name, normalize=False))
-        # print(f"[lift_axis] Z-axis ticks: {ticks}")
-        # print(f"[lift_axis] Z-axis height: {self.get_height_mm():.2f} mm")
+                self._target_mm = None
+                self._target_deadline = None
+                velocity = float(action[key_v])
+                if not math.isfinite(velocity):
+                    raise ValueError("Lift velocity must be finite")
+                if velocity == 0:
+                    self.stop()
+                else:
+                    velocity = self._guard_velocity(velocity, self._checked_height())
+                    self._bus.write("Goal_Velocity", self.cfg.name, velocity)
+        except Exception:
+            self.stop()
+            raise

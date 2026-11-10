@@ -135,7 +135,12 @@ def main():
                 )
                 watchdog_active = _stop_base_and_lift(robot)
 
-            
+            # Watchdog cancellation runs first so an expired command cannot restart.
+            try:
+                robot.lift.update()
+            except Exception:
+                logging.exception("Lift target update failed; stop requested")
+
             last_observation = robot.get_observation()
 
             # Encode ndarrays to base64 strings
