@@ -65,6 +65,21 @@ def _stop_base_and_lift(robot) -> bool:
     return stopped
 
 
+def _shutdown_robot_and_host(robot, host) -> None:
+    """Request both motion stops before releasing robot and host resources."""
+    if robot is not None:
+        _stop_base_and_lift(robot)
+        try:
+            robot.disconnect()
+        except Exception:
+            logging.exception("Failed to disconnect robot")
+    if host is not None:
+        try:
+            host.disconnect()
+        except Exception:
+            logging.exception("Failed to disconnect host")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run AlohaMini LeKiwi host process")
     parser.add_argument(
@@ -87,28 +102,29 @@ def main():
     )
     args = parser.parse_args()
 
-    logging.info("Configuring LeKiwi")
-    robot_config = LeKiwiConfig()
-    robot_config.id = "AlohaMiniRobot"
-    robot_config.robot_model = args.robot_model
-    robot_config.no_follower = args.no_follower
-    if args.no_follower:
-        logging.info("no_follower mode: follower arms will not connect, only base and lift operate.")
-    robot = LeKiwi(robot_config)
-
-
-    logging.info("Connecting AlohaMini")
-    robot.connect()
-
-    logging.info("Starting HostAgent")
-    host_config = LeKiwiHostConfig()
-    host = LeKiwiHost(host_config)
-
-    last_cmd_time = time.time()
-    watchdog_active = False
-    logging.info("Waiting for commands...")
-
+    robot = None
+    host = None
     try:
+        logging.info("Configuring LeKiwi")
+        robot_config = LeKiwiConfig()
+        robot_config.id = "AlohaMiniRobot"
+        robot_config.robot_model = args.robot_model
+        robot_config.no_follower = args.no_follower
+        if args.no_follower:
+            logging.info("no_follower mode: follower arms will not connect; only the base and lift are active.")
+        robot = LeKiwi(robot_config)
+
+        logging.info("Connecting AlohaMini")
+        robot.connect()
+
+        logging.info("Starting HostAgent")
+        host_config = LeKiwiHostConfig()
+        host = LeKiwiHost(host_config)
+
+        last_cmd_time = time.time()
+        watchdog_active = False
+        logging.info("Waiting for commands...")
+
         # Business logic
         start = time.perf_counter()
         duration = 0
@@ -170,14 +186,7 @@ def main():
         print("Keyboard interrupt received. Exiting...")
     finally:
         print("Shutting down AlohaMini Host.")
-        try:
-            robot.disconnect()
-        except Exception as e:
-            print(f"Error during robot.disconnect(): {e}")
-        try:
-            host.disconnect()
-        except Exception as e:
-            print(f"Error during host.disconnect(): {e}")
+        _shutdown_robot_and_host(robot, host)
 
     logging.info("Finished AlohaMini cleanly")
 
