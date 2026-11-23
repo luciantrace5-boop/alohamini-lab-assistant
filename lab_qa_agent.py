@@ -4,7 +4,7 @@
 技能：look / detect / show / point / search / act / adjust_view / center_view / range / knowledge / done。
 每轮调度前自动抓升降+腕最新帧并附给模型（不经 skill、不另开一轮问答）。
 look/show 仅作兼容；日常看图不必再调。接触类动作用 act（按/拨/拧/推），不要为仪器写专用脚本。
-search 在用户明确说「找 / 帮我打开（需先找）」时执行（底盘旋转 + 升降高度遍历）。
+search 在用户明确说「找 / 帮我打开（需先找）」时执行（胸前相机原地环顾；没找到才分段沿通道前进）。
 目标偏边时用 center_view 收到升降视野中部；高度用 adjust_view，由画面规则驱动，不要猜毫米。
 """
 from __future__ import annotations
@@ -24,6 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from chassis_forward import chassis_forward
 from chassis_yaw import chassis_yaw, ensure_lekiwi_host, stop_lekiwi_host
 
 _FULL_LOG = Path(os.environ.get("LAB_QA_FULL_LOG", "/tmp/lab_qa_full.log"))
@@ -103,7 +104,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 # 按 USB 序列号固定，避免 /dev/videoN 随插拔顺序漂移
 LIFT_DEVICE = os.environ.get(
     "LIFT_CAMERA_DEVICE",
-    "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+    "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
 )
 WRIST_DEVICE = os.environ.get(
     "CAMERA_DEVICE",
@@ -220,6 +221,13 @@ PART_MAX_IOU = float(os.environ.get("PART_MAX_IOU", "0.25"))
 SEARCH_YAW_WAYPOINTS_DEG = (0.0, 30.0, 60.0, 90.0, 0.0, -30.0, -60.0, -90.0)
 SEARCH_MAX_YAW_DEG = float(os.environ.get("SEARCH_MAX_YAW_DEG", "90"))
 SEARCH_STEP_DEG = float(os.environ.get("SEARCH_STEP_DEG", "30"))
+SEARCH_FORWARD_STEP_M = min(0.20, max(0.05, float(os.environ.get("SEARCH_FORWARD_STEP_M", "0.12"))))
+SEARCH_FORWARD_MAX_STEPS = min(6, max(0, int(os.environ.get("SEARCH_FORWARD_MAX_STEPS", "4"))))
+SEARCH_FORWARD_VEL_MPS = min(0.08, max(0.04, float(os.environ.get("SEARCH_FORWARD_VEL_MPS", "0.06"))))
+SEARCH_APPROACH_MAX_STEPS = min(6, max(0, int(os.environ.get("SEARCH_APPROACH_MAX_STEPS", "4"))))
+SEARCH_APPROACH_STOP_HEIGHT_PX = max(80, int(os.environ.get("SEARCH_APPROACH_STOP_HEIGHT_PX", "120")))
+SEARCH_APPROACH_STOP_BOTTOM_PX = min(470, max(350, int(os.environ.get("SEARCH_APPROACH_STOP_BOTTOM_PX", "410"))))
+SEARCH_PATH_CLEAR_CONFIDENCE = min(1.0, max(0.5, float(os.environ.get("SEARCH_PATH_CLEAR_CONFIDENCE", "0.75"))))
 SEARCH_BEHIND_RE = re.compile(r"身后|背后|后面|后边|你后面|在后面")
 SEARCH_MIN_CONF = float(os.environ.get("SEARCH_MIN_CONF", "0.70"))
 # 升降台画面已居中后，底盘再额外偏航（度）：正=左转。center_view 固定再向右转 8°。
@@ -1666,8 +1674,9 @@ class LabQaAgent:
         behind = bool(SEARCH_BEHIND_RE.search(self.user_text or ""))
         origin_deg = 180.0 if behind else 0.0
         waypoints = self._search_yaw_waypoints(origin_deg)
-        # 相对当前高度：0 → +Δ → −2Δ（回到 −Δ）→ 再回到 0；与偏航嵌套，先高度后旋转。
-        lift_mm = float(os.environ.get("SEARCH_LIFT_STEP_MM", "30"))
+        # 胸前相机已由用户手动抬高；搜索固定当前高度，避免触碰升降机构。
+        # 仅当现场明确设置正值时才启用旧的高度遍历。
+        lift_mm = max(0.0, float(os.environ.get("SEARCH_LIFT_STEP_MM", "0")))
         steps_log: list[dict[str, Any]] = []
         current_yaw = 0.0
         height_offset = 0.0
@@ -1675,9 +1684,14 @@ class LabQaAgent:
         lift_height_moved = False
         result_returned = False
         result_return_error = ""
-        dry = not self.execute_point
-        if os.environ.get("LAB_QA_AUTO_POINT", "").strip() == "1" and self.execute_point:
-            dry = False
+        forward_steps = 0
+        approach_steps = 0
+        target_lost_during_approach = False
+        path_checks = 0
+        path_blocked = False
+        path_blocker = ""
+        # --scan 本身就是对底盘搜索动作的明确开关；不要求无关的 --execute。
+        dry = False
 
         # 硬性：当前升降台已看到 → 绝不启 lekiwi / 转底盘 / 归零升降柱
         self.look("lift")
@@ -1688,44 +1702,53 @@ class LabQaAgent:
                 pre_hit = item
                 break
         if pre_hit:
+            bbox = pre_hit.get("bbox_px") or []
+            target_height_px = float(bbox[3]) - float(bbox[1]) if len(bbox) == 4 else 0.0
+            target_bottom_px = float(bbox[3]) if len(bbox) == 4 else 0.0
+            if (
+                target_height_px >= SEARCH_APPROACH_STOP_HEIGHT_PX
+                or target_bottom_px >= SEARCH_APPROACH_STOP_BOTTOM_PX
+                or not bbox
+            ):
+                print(
+                    f"search 停止：{target!r} 已到近距观察阈值 "
+                    f"(bbox_h={target_height_px:.0f}px bottom={target_bottom_px:.0f}px)",
+                    file=sys.stderr,
+                )
+                return {
+                    "ok": True,
+                    "skill": "search",
+                    "target": target,
+                    "scanned": False,
+                    "skipped_motion": True,
+                    "scheme": "already_visible_safe_standoff",
+                    "found": True,
+                    "near_target": True,
+                    "hit": pre_hit,
+                    "side": pre_hit.get("side"),
+                    "pixel_center": pre_hit.get("pixel_center"),
+                    "steps": [{"detect": pre.get("results"), "found": True}],
+                    "note": (
+                        f"已看到 {target!r}，目标已到近距观察阈值；底盘保持停止，"
+                        "不再向凳子或桌沿直行。"
+                    ),
+                }
+            found_hit = pre_hit
             print(
-                f"search 短路：升降台当前帧已看到 {target!r} "
-                f"（{pre_hit.get('side')} px={pre_hit.get('pixel_center')}），"
-                f"跳过底盘与升降遍历",
+                f"search 已看到 {target!r}（{pre_hit.get('side')} px={pre_hit.get('pixel_center')}），"
+                "将按目标框微调方向并短步靠近",
                 file=sys.stderr,
             )
-            result = {
-                "ok": True,
-                "skill": "search",
-                "target": target,
-                "scanned": False,
-                "skipped_motion": True,
-                "scheme": "already_visible_no_chassis",
-                "found": True,
-                "hit": pre_hit,
-                "side": pre_hit.get("side"),
-                "pixel_center": pre_hit.get("pixel_center"),
-                "yaw_deg": 0.0,
-                "height_offset_mm": 0.0,
-                "steps": [{"detect": pre.get("results"), "found": True, "yaw_deg": 0.0}],
-                "note": (
-                    f"升降台当前已看到 {target!r}，未启动底盘、未归零升降柱。"
-                    "请 center_view（优先只调高度）后 point，不要再 search。"
-                ),
-            }
-            if SEARCH_AUTO_CENTER and not dry:
-                result["note"] += " 画面正中请在 search 之后自行 center_view。"
-            return result
 
-        height_plan = [0.0, lift_mm, -2.0 * lift_mm, lift_mm]
+        height_plan = [0.0] if lift_mm < 0.5 else [0.0, lift_mm, -2.0 * lift_mm, lift_mm]
         print(
             f"底盘 search：目标 {target!r}，航点 {waypoints}"
             f"{'（用户说在身后，先转到 180°）' if behind else ''}，"
-            f"升降步进 {lift_mm:.0f}mm",
+            f"固定升降高度（显式配置时步进 {lift_mm:.0f}mm），"
+            f"未找到后分段前进 {SEARCH_FORWARD_STEP_M:.2f}m × 最多 {SEARCH_FORWARD_MAX_STEPS}",
             file=sys.stderr,
         )
-        # 多步偏航：会话级开/关 lekiwi；单步 manage_lekiwi=False，避免每步启停占总线
-        # 注意：lekiwi 启动会把升降柱 home 到 0mm，故仅在确认当前帧没有目标后才启动
+        # 多步底盘运动：会话级开/关 lekiwi；确认当前帧没有目标后才启动。
         def _yaw_to(target_yaw: float) -> None:
             nonlocal current_yaw
             while abs(target_yaw - current_yaw) >= 0.5:
@@ -1733,6 +1756,44 @@ class LabQaAgent:
                 step = max(-SEARCH_STEP_DEG, min(SEARCH_STEP_DEG, step))
                 chassis_yaw(step, manage_lekiwi=False)
                 current_yaw = round(current_yaw + step, 3)
+
+        def _forward_path_guard() -> dict[str, Any]:
+            """直行前检查画面下方的近处地面；看不清或模型失败时拒绝移动。"""
+            look = self.look("lift")
+            jpeg = self.frames.get("lift")
+            url = os.environ.get("VISION_API_URL", "").rstrip("/")
+            key = os.environ.get("VISION_API_KEY", "")
+            model = os.environ.get("VISION_MODEL", "")
+            if not look.get("ok") or not jpeg or not url or not key or not model:
+                return {"clear": False, "confidence": 0.0, "blocker": "路径图像或视觉 API 不可用"}
+            endpoint = url if url.endswith("/chat/completions") else url + "/chat/completions"
+            prompt = (
+                "你是移动机器人路径观察员，只检查下一段约 12 厘米的直行安全，不规划机械臂。"
+                "这是胸前相机画面：画面下沿是机器人近处，画面下方中央对应正前方地面。"
+                "判断底盘正前方地面是否有连续可见的空地，且下一小段不会碰到桌沿、桌腿、凳子、"
+                "线缆、纸箱、人或其他物体。桌面边缘横跨前方、障碍物压到画面下方中央、"
+                "或距离无法判断时，一律 clear=false。只能在近处地面清晰且宽度足够时返回 true。"
+                "只返回 JSON：{clear: true/false, confidence: 0到1, blocker: 简短中文原因}。"
+            )
+            try:
+                raw = _vision_chat(
+                    endpoint,
+                    key,
+                    model,
+                    prompt,
+                    jpeg,
+                    max_tokens=180,
+                    detail="high",
+                    timeout_s=25.0,
+                )
+                confidence = float(raw.get("confidence") or 0.0)
+                return {
+                    "clear": bool(raw.get("clear")) and confidence >= SEARCH_PATH_CLEAR_CONFIDENCE,
+                    "confidence": confidence,
+                    "blocker": str(raw.get("blocker") or raw.get("reason") or "未确认近处路径畅通"),
+                }
+            except Exception as exc:
+                return {"clear": False, "confidence": 0.0, "blocker": f"路径视觉判断失败：{exc}"}
 
         if not dry:
             ensure_lekiwi_host()
@@ -1743,43 +1804,17 @@ class LabQaAgent:
                     _yaw_to(origin_deg)
                 else:
                     current_yaw = origin_deg
-            for d_h in height_plan:
-                if abs(d_h) >= 0.5:
-                    lift_move = nudge_direction(
-                        "up" if d_h > 0 else "down",
-                        delta_mm=abs(d_h),
-                        dry_run=dry,
-                    )
-                    steps_log.append({"lift_delta_mm": d_h, "lift_move": lift_move})
-                    if lift_move.get("ok") and not lift_move.get("skipped"):
-                        height_offset += d_h
-                        lift_height_moved = True
+            def _scan_here() -> bool:
+                nonlocal found_hit
                 for abs_yaw in waypoints:
                     delta = abs_yaw - current_yaw
                     move: dict[str, Any] = {"delta_deg": 0.0, "skipped": True}
                     if abs(delta) >= 0.5:
                         try:
-                            if dry:
-                                move = {"ok": True, "dry_run": True, "delta_deg": delta}
-                                current_yaw = abs_yaw
-                            else:
-                                _yaw_to(abs_yaw)
-                                move = {"ok": True, "delta_deg": delta}
+                            _yaw_to(abs_yaw)
+                            move = {"ok": True, "delta_deg": delta}
                         except Exception as exc:
-                            try:
-                                if not dry and abs(current_yaw) >= 0.5:
-                                    _yaw_to(0.0)
-                            except Exception:
-                                pass
-                            return {
-                                "ok": False,
-                                "skill": "search",
-                                "target": target,
-                                "scanned": True,
-                                "error": f"底盘转向失败：{exc}",
-                                "yaw_deg": current_yaw,
-                                "steps": steps_log,
-                            }
+                            raise RuntimeError(f"底盘转向失败：{exc}") from exc
                     look = self.look("lift")
                     detected = self.detect([target], "lift")
                     hit = None
@@ -1787,37 +1822,157 @@ class LabQaAgent:
                         if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF:
                             hit = item
                             break
-                    step_rec = {
+                    steps_log.append({
+                        "phase": "look_and_detect",
                         "yaw_deg": current_yaw,
                         "height_offset_mm": height_offset,
                         "move": move,
-                        "look": {
-                            "ok": look.get("ok"),
-                            "mean": look.get("mean"),
-                            "too_dark": look.get("too_dark"),
-                        },
+                        "look": {"ok": look.get("ok"), "mean": look.get("mean"), "too_dark": look.get("too_dark")},
                         "detect": detected.get("results"),
                         "found": bool(hit),
-                    }
-                    steps_log.append(step_rec)
+                    })
                     print(
-                        f"  search@h={height_offset:+.0f}mm yaw={current_yaw:+.0f}° "
-                        f"found={bool(hit)} conf={(hit or {}).get('confidence')}",
+                        f"  search yaw={current_yaw:+.0f}° found={bool(hit)} conf={(hit or {}).get('confidence')}",
                         file=sys.stderr,
                     )
                     if hit:
                         found_hit = hit
+                        return True
+                return False
+
+            # 起点没看到时先环顾；仍没找到再分段沿通道前进。
+            if not found_hit:
+                if lift_mm >= 0.5:
+                    for d_h in height_plan[1:]:
+                        lift_move = nudge_direction("up" if d_h > 0 else "down", delta_mm=abs(d_h), dry_run=False)
+                        steps_log.append({"lift_delta_mm": d_h, "lift_move": lift_move})
+                        if lift_move.get("ok") and not lift_move.get("skipped"):
+                            height_offset += d_h
+                            lift_height_moved = True
+                        if _scan_here():
+                            break
+                else:
+                    _scan_here()
+
+                while not found_hit and forward_steps < SEARCH_FORWARD_MAX_STEPS:
+                    if abs(current_yaw - origin_deg) >= 0.5:
+                        _yaw_to(origin_deg)
+                    path_checks += 1
+                    guard = _forward_path_guard()
+                    steps_log.append({"phase": "corridor_path_guard", **guard})
+                    if not guard.get("clear"):
+                        path_blocked = True
+                        path_blocker = str(guard.get("blocker") or "近处路径不清楚")
+                        print(f"  前方通道未确认安全，停车：{path_blocker}", file=sys.stderr)
                         break
-                if found_hit:
+                    forward = chassis_forward(
+                        SEARCH_FORWARD_STEP_M,
+                        x_vel_mps=SEARCH_FORWARD_VEL_MPS,
+                        settle_s=0.6,
+                        manage_lekiwi=False,
+                    )
+                    forward_steps += 1
+                    steps_log.append({
+                        "phase": "corridor_step",
+                        "segment": forward_steps,
+                        "move": forward,
+                        "cumulative_forward_m": round(forward_steps * SEARCH_FORWARD_STEP_M, 3),
+                    })
+                    print(
+                        f"  search forward segment={forward_steps}/{SEARCH_FORWARD_MAX_STEPS} "
+                        f"distance≈{forward_steps * SEARCH_FORWARD_STEP_M:.2f}m",
+                        file=sys.stderr,
+                    )
+                    if _scan_here():
+                        break
+
+            # 目标较远时，依据检测框微调朝向并有限短步靠近；到近距阈值即停车。
+            steering_steps = 0
+            while found_hit and approach_steps < SEARCH_APPROACH_MAX_STEPS:
+                bbox = found_hit.get("bbox_px") or []
+                if len(bbox) != 4:
                     break
-            if found_hit and not dry:
-                found_hit, reveal_yaw = self._search_reveal(
-                    target,
-                    found_hit,
-                    current_yaw,
-                    _yaw_to,
+                bbox_height = float(bbox[3]) - float(bbox[1])
+                bbox_bottom = float(bbox[3])
+                if bbox_height >= SEARCH_APPROACH_STOP_HEIGHT_PX or bbox_bottom >= SEARCH_APPROACH_STOP_BOTTOM_PX:
+                    break
+
+                yaw_delta = suggest_yaw_from_bbox(bbox, image_w=self.width, max_step_deg=5.0)
+                if yaw_delta is not None:
+                    if steering_steps >= 4:
+                        break
+                    _yaw_to(current_yaw + float(yaw_delta))
+                    steering_steps += 1
+                    look = self.look("lift")
+                    detected = self.detect([target], "lift")
+                    hit = next((item for item in detected.get("results") or []
+                                if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF), None)
+                    steps_log.append({
+                        "phase": "target_steer",
+                        "yaw_deg": current_yaw,
+                        "yaw_delta_deg": float(yaw_delta),
+                        "look_ok": look.get("ok"),
+                        "detect": detected.get("results"),
+                        "found": bool(hit),
+                    })
+                    if not hit:
+                        found_hit = None
+                        target_lost_during_approach = True
+                        break
+                    found_hit = hit
+                    continue
+
+                path_checks += 1
+                guard = _forward_path_guard()
+                steps_log.append({"phase": "approach_path_guard", **guard})
+                if not guard.get("clear"):
+                    path_blocked = True
+                    path_blocker = str(guard.get("blocker") or "近处路径不清楚")
+                    print(f"  目标前方未确认安全，停车：{path_blocker}", file=sys.stderr)
+                    break
+                forward = chassis_forward(
+                    SEARCH_FORWARD_STEP_M,
+                    x_vel_mps=SEARCH_FORWARD_VEL_MPS,
+                    settle_s=0.6,
+                    manage_lekiwi=False,
                 )
-                current_yaw = reveal_yaw
+                approach_steps += 1
+                forward_steps += 1
+                look = self.look("lift")
+                detected = self.detect([target], "lift")
+                hit = next((item for item in detected.get("results") or []
+                            if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF), None)
+                steps_log.append({
+                    "phase": "target_approach_step",
+                    "segment": approach_steps,
+                    "move": forward,
+                    "look_ok": look.get("ok"),
+                    "detect": detected.get("results"),
+                    "found": bool(hit),
+                })
+                if not hit:
+                    found_hit = None
+                    target_lost_during_approach = True
+                    break
+                found_hit = hit
+
+            if target_lost_during_approach:
+                try:
+                    if abs(current_yaw) >= 0.5:
+                        _yaw_to(0.0)
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "skill": "search",
+                    "target": target,
+                    "found": False,
+                    "stopped": True,
+                    "forward_segments": forward_steps,
+                    "approach_segments": approach_steps,
+                    "steps": steps_log,
+                    "note": "靠近时目标暂时丢失；已停车并停止继续前进，请重新观察后再搜索。",
+                }
             if not found_hit and abs(current_yaw) >= 0.5 and not dry:
                 try:
                     _yaw_to(0.0)
@@ -1827,16 +1982,42 @@ class LabQaAgent:
                     result_return_error = str(exc)
             elif not found_hit:
                 result_returned = True
+        except Exception as exc:
+            try:
+                if abs(current_yaw) >= 0.5:
+                    _yaw_to(0.0)
+            except Exception as return_exc:
+                result_return_error = str(return_exc)
+            return {
+                "ok": False,
+                "skill": "search",
+                "target": target,
+                "scanned": True,
+                "error": str(exc),
+                "yaw_deg": current_yaw,
+                "forward_segments": forward_steps,
+                "forward_distance_m": round(forward_steps * SEARCH_FORWARD_STEP_M, 3),
+                "returned_to_start": abs(current_yaw) < 0.5,
+                "return_error": result_return_error or None,
+                "steps": steps_log,
+            }
         finally:
             if not dry:
                 stop_lekiwi_host()
 
+        final_bbox = (found_hit or {}).get("bbox_px") or []
+        final_height_px = float(final_bbox[3]) - float(final_bbox[1]) if len(final_bbox) == 4 else 0.0
+        final_bottom_px = float(final_bbox[3]) if len(final_bbox) == 4 else 0.0
+        near_target = (
+            final_height_px >= SEARCH_APPROACH_STOP_HEIGHT_PX
+            or final_bottom_px >= SEARCH_APPROACH_STOP_BOTTOM_PX
+        )
         result: dict[str, Any] = {
             "ok": True,
             "skill": "search",
             "target": target,
             "scanned": True,
-            "scheme": "lift_height_then_chassis_stop_look_detect",
+            "scheme": "fixed_lift_visual_scan_steer_approach_safe_standoff",
             "max_yaw_deg": SEARCH_MAX_YAW_DEG,
             "step_deg": SEARCH_STEP_DEG,
             "waypoints": waypoints,
@@ -1846,12 +2027,27 @@ class LabQaAgent:
             "hit": found_hit,
             "steps": steps_log,
             "lift_height_moved": lift_height_moved,
+            "forward_segments": forward_steps,
+            "forward_distance_m": round(forward_steps * SEARCH_FORWARD_STEP_M, 3),
+            "approach_segments": approach_steps,
+            "path_checks": path_checks,
+            "path_blocked": path_blocked,
+            "path_blocker": path_blocker or None,
+            "near_target": near_target,
+            "target_bbox_height_px": final_height_px,
+            "target_bbox_bottom_px": final_bottom_px,
         }
         if found_hit:
-            result["note"] = (
-                f"在相对起点 {current_yaw:+.0f}° 朝向用升降台看到 {target!r}，"
-                "已朝目标在画面中的一侧再转 15°。搜索结束，不在这里把整机转到画面正中。"
-            )
+            if path_blocked:
+                result["note"] = (
+                    f"已看到 {target!r}，但前方路径没有确认安全，已停车，没有继续前进：{path_blocker}"
+                )
+            else:
+                result["note"] = (
+                    f"用升降台看到 {target!r}；本次靠近 {approach_steps} 段，"
+                    + ("已到近距阈值并停车。" if near_target else "达到分段上限后停车。")
+                    + "保留当前画面供后续对准。"
+                )
             result["side"] = found_hit.get("side")
             result["pixel_center"] = found_hit.get("pixel_center")
         else:
@@ -1859,15 +2055,21 @@ class LabQaAgent:
             result["yaw_deg"] = 0.0 if result_returned else current_yaw
             if result_return_error:
                 result["return_error"] = result_return_error
-            result["ask_behind"] = True
-            result["note"] = (
-                "左右都没看到，已经转回原来的朝向。"
-                + (
-                    "身后也找过了。请告诉我它大概在哪一侧。"
-                    if behind
-                    else "是不是在我身后？"
+            if path_blocked:
+                result["note"] = (
+                    f"未检出 {target!r}，且前方路径没有确认安全，已停车，没有继续前进：{path_blocker}"
                 )
-            )
+            else:
+                result["ask_behind"] = True
+                result["note"] = (
+                    f"已完成原地环顾并前进约 {result['forward_distance_m']:.2f}m（{forward_steps} 段），"
+                    "未检出目标；底盘已转回原来的朝向。"
+                    + (
+                        "身后也找过了。请告诉我它大概在哪一侧。"
+                        if behind
+                        else "是不是在我身后？"
+                    )
+                )
         return result
 
     def _lift_sees_instrument(self) -> bool:
@@ -2241,12 +2443,12 @@ class LabQaAgent:
 
     def ask_knowledge(self, question: str) -> dict[str, Any]:
         """调度主动查知识库。回答放进回传，由下一轮 say 说给用户。"""
-        from lab.knowledge import knowledge_configured, query_knowledge
+        from lab.knowledge import knowledge_available, query_knowledge
 
         question = str(question or "").strip() or str(self.user_text or "").strip()
         if not question:
             return {"ok": False, "skill": "knowledge", "error": "knowledge 需要 question"}
-        if not knowledge_configured():
+        if not knowledge_available():
             return {"ok": False, "skill": "knowledge", "error": "知识库未配置"}
         try:
             answer = query_knowledge(question)
@@ -2786,7 +2988,7 @@ def main() -> int:
     parser.add_argument(
         "--scan",
         action="store_true",
-        help="允许 search 驱动底盘原地停-看-判（默认相对起点 ±SEARCH_MAX_YAW_DEG，测试 30°）",
+        help="允许 search 环顾；未找到时低速分段前进并在每段后停下识别",
     )
     parser.add_argument(
         "--run-observe-then-resume",
@@ -2840,7 +3042,7 @@ def main() -> int:
     print(
         "多轮对话：输入问题回车；空行退出。\n"
         "会显示【AI决策】与技能。只找不打开时，AI 应问你下一步再停。\n"
-        "动臂请加 --execute；底盘 search 请加 --scan。"
+        "动臂请加 --execute；底盘 search 请加 --scan（未命中后会低速分段前进）。"
     )
     session = LabChatSession(agent)
     # 若用了 --run-observe-then-resume，第一句仍走 seed
@@ -2872,3 +3074,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
