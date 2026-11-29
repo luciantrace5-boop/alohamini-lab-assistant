@@ -110,13 +110,24 @@ def main():
             "  alohamini2lite: am-follower-6dof-lite, base sts3215, lift sts3215, lead=84 mm/rev"
         ),
     )
-    parser.add_argument(
+    arm_mode = parser.add_mutually_exclusive_group()
+    arm_mode.add_argument(
         "--no_follower",
         action="store_true",
         help=(
             "Do not connect follower arms. The base remains active, but the lift axis "
             "is also disabled because it shares the right bus with the follower arms. "
             "Use together with --no_leader on the teleoperate side."
+        ),
+    )
+    arm_mode.add_argument(
+        "--left_arm_only",
+        action="store_true",
+        help=(
+            "Connect only the left follower arm (and the base) on the left bus; skip the "
+            "right bus entirely, leaving the right follower arm and the right-bus lift axis "
+            "disconnected. Use when the right bus (ACM0) has no servo response but the left "
+            "arm (ACM1) does. Mutually exclusive with --no_follower."
         ),
     )
     args = parser.parse_args()
@@ -129,7 +140,13 @@ def main():
         robot_config.id = "AlohaMiniRobot"
         robot_config.robot_model = args.robot_model
         robot_config.no_follower = args.no_follower
-        if args.no_follower:
+        robot_config.left_arm_only = args.left_arm_only
+        if args.left_arm_only:
+            logging.info(
+                "left_arm_only mode: only the left follower arm and base are active; "
+                "the right bus is not created, so the right arm and lift axis stay disconnected."
+            )
+        elif args.no_follower:
             logging.info(
                 "no_follower mode: follower arms and the right-bus lift axis are disabled; "
                 "only the base remains active."

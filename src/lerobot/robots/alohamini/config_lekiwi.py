@@ -52,6 +52,11 @@ class LeKiwiConfig(RobotConfig):
     # Use together with --no_leader on the teleoperate side for base-only teleoperation.
     no_follower: bool = False
 
+    # When True, enable only the left follower arm (plus the base) and skip the right bus,
+    # so the right follower arm and the right-bus lift axis stay disconnected. Use when the
+    # right bus (ACM0) has no servo response but the left arm (ACM1) does.
+    left_arm_only: bool = False
+
 
 
 
