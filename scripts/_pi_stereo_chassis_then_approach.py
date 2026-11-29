@@ -23,7 +23,7 @@ OUT = Path("/tmp/approach_from_here")
 TARGET = os.environ.get("ACT_STEREO_TARGET", "绿色POWER翘板靠近ON可按区")
 LIFT_DEV = os.environ.get(
     "LIFT_CAMERA_DEVICE",
-    "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+    "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
 )
 
 

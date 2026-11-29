@@ -19,7 +19,7 @@ export CHASSIS_STEREO_CHECK=1
 export APPROACH_TOUCH_CONFIRM=DRIVE_FORWARD
 export ACT_STEREO_TARGET='绿色POWER翘板靠近ON可按区'
 export CAMERA_DEVICE=/dev/v4l/by-id/usb-KD-231023-J_Integrated_Webcam_HD-video-index0
-export LIFT_CAMERA_DEVICE=/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0
+export LIFT_CAMERA_DEVICE=/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0
 export LEFT_ARM_PORT=/dev/am_arm_follower_left
 export ALOHA_LEFT_ARM_PORT=/dev/am_arm_follower_left
 

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 import calibrate_lift_dual_camera as m  # noqa: E402
 
 LEFT = "/dev/v4l/by-id/usb-KD-231023-J_Integrated_Webcam_HD-video-index0"
-LIFT = "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0"
+LIFT = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
 OUT = Path("/tmp/lift_board_probe")
 
 

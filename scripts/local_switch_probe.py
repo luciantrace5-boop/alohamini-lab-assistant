@@ -77,7 +77,7 @@ def read_left_pose() -> list[float]:
 def load_live_images() -> tuple[np.ndarray, np.ndarray, dict]:
     from vision_scene_analyzer import capture_jpeg
 
-    lift_device = "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0"
+    lift_device = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
     wrist_device = "/dev/v4l/by-id/usb-KD-231023-J_Integrated_Webcam_HD-video-index0"
     lift_jpeg = capture_jpeg(lift_device, 640, 480)
     wrist_jpeg = capture_jpeg(wrist_device, 640, 480)

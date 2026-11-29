@@ -18,8 +18,10 @@ import base64
 import inspect
 import json
 import logging
+import math
 from functools import cached_property
 import os
+import time
 from typing import Any
 
 import cv2
@@ -69,6 +71,8 @@ class LeKiwiClient(Robot):
 
         self.last_remote_state = {}
         self._lift_target_mm = None
+        self._lift_key_latched = False
+        self._last_remote_state_received_at: float | None = None
 
         # Define three speed levels and a current index
         self.speed_levels = [
@@ -298,6 +302,7 @@ class LeKiwiClient(Robot):
 
         self.last_frames = new_frames
         self.last_remote_state = new_state
+        self._last_remote_state_received_at = time.monotonic()
 
         return new_frames, new_state
 
@@ -374,22 +379,35 @@ class LeKiwiClient(Robot):
     def _from_keyboard_to_lift_action(self, pressed_keys: np.ndarray):
         up_pressed = self.teleop_keys.get("lift_up", "u") in pressed_keys
         dn_pressed = self.teleop_keys.get("lift_down", "j") in pressed_keys
-        now_pressed = up_pressed or dn_pressed
+        if not up_pressed and not dn_pressed:
+            self._lift_key_latched = False
+            return {}
+        if self._lift_key_latched:
+            return {}
+        self._lift_key_latched = True
+        if up_pressed == dn_pressed:
+            return {}
 
-        # Read the last height (mm) reported by the Host
-        h_now = float(self.last_remote_state.get("lift_axis.height_mm", 0.0))
+        received_at = self._last_remote_state_received_at
+        if received_at is None or time.monotonic() - received_at > 0.5:
+            return {}
+        try:
+            h_now = float(self.last_remote_state["lift_axis.height_mm"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {}
+        if not math.isfinite(h_now):
+            return {}
 
-        if not now_pressed:
-            return {"lift_axis.height_mm": h_now, "lift_axis.vel": 0}
-
-        step_mm = 50.0
-        if up_pressed and not dn_pressed:
-            target = h_now + step_mm
-        elif dn_pressed and not up_pressed:
-            target = h_now - step_mm
+        lift_cfg = LiftAxisConfig()
+        step_mm = 5.0
+        if up_pressed:
+            target = min(h_now + step_mm, lift_cfg.soft_max_mm)
         else:
-            target = h_now
-
+            if h_now <= lift_cfg.descent_floor_mm:
+                return {}
+            target = max(h_now - step_mm, lift_cfg.descent_floor_mm)
+        if target == h_now:
+            return {}
         return {"lift_axis.height_mm": target}
 
 
@@ -423,7 +441,22 @@ class LeKiwiClient(Robot):
     @check_if_not_connected
     def disconnect(self):
         """Cleans ZMQ comms"""
-
+        try:
+            self.zmq_cmd_socket.send_string(
+                json.dumps(
+                    {
+                        "x.vel": 0.0,
+                        "y.vel": 0.0,
+                        "theta.vel": 0.0,
+                        "lift_axis.vel": 0.0,
+                    }
+                ),
+                flags=self._zmq.NOBLOCK,
+            )
+        except self._zmq.Again:
+            logging.warning("Could not enqueue final zero-velocity command before disconnect")
+        except self._zmq.ZMQError:
+            logging.exception("Failed to send final zero-velocity command before disconnect")
         self.zmq_observation_socket.close()
         self.zmq_cmd_socket.close()
         self.zmq_context.term()

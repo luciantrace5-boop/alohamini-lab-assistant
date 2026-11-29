@@ -49,10 +49,11 @@ class NudgeResultTests(unittest.TestCase):
         modules = {"lerobot": types.ModuleType("lerobot"), "lerobot.motors": motors,
                    "lerobot.motors.feetech": feetech}
         with patch.dict(sys.modules, modules), patch.object(lift.time, "sleep"), \
-             patch.object(lift.time, "time", side_effect=[0, elapsed]), \
+             patch.object(lift.time, "monotonic", side_effect=[0, elapsed]), \
              patch.object(lift, "LEAD_MM_PER_REV", 84), patch.object(lift, "DIR_SIGN", -1), \
-             patch.object(lift, "V_CMD", 900), patch.object(lift, "MAX_CURRENT_MA", 450):
-            return lift.nudge_lift_mm(25, dry_run=False, port="FAKE_ONLY")
+             patch.object(lift, "V_CMD", 900), patch.object(lift, "MAX_CURRENT_MA", 450), \
+             patch.dict("os.environ", {"LIFT_MOTION_ENABLE": "1"}):
+            return lift.nudge_lift_mm(5, dry_run=False, port="FAKE_ONLY")
 
     def assert_stopped(self, bus):
         self.assertEqual(bus.writes[-1], ("Goal_Velocity", 0))
@@ -68,7 +69,7 @@ class NudgeResultTests(unittest.TestCase):
         self.assert_stopped(bus)
 
     def test_reached_target_stays_successful(self):
-        bus = FakeBus(positions=(0, 1200, 1200))
+        bus = FakeBus(positions=(100, 3900, 3900))
         result = self.run_fake(bus, elapsed=0.1)
         self.assertTrue(result["ok"])
         self.assertFalse(result["timed_out"])

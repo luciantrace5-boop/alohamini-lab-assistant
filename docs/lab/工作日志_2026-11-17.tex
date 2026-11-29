@@ -1,0 +1,39 @@
+\documentclass[UTF8,12pt]{ctexart}
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\setlist[itemize]{leftmargin=2em,itemsep=0.35em}
+\title{AlohaMini 项目工作日志}
+\author{视觉识别与移动控制闭环}
+\date{2026年11月17日}
+\begin{document}
+\maketitle
+
+\section{环境变动}
+\begin{itemize}
+  \item 在视觉组本地工作区 \texttt{work/alohamini-lab-assistant}（分支 \texttt{codex/offline-oscilloscope-vision}）继续修改；在同学导航仓库的独立本地副本 \texttt{work/nav\_bringup-integration}（分支 \texttt{codex/base-pose-contract}）修改导航接口。改动没有推送到同学的远端仓库，也没有部署到树莓派。
+  \item 本次没有连接树莓派、启动 ROS/rosbridge、调用视觉 API 或发送实机控制命令；未改变机器人接线或现场环境。
+  \item 对相关 Python 文件执行静态编译，并对两个仓库执行 \texttt{git diff --check}，均通过。未运行测试。
+\end{itemize}
+
+\section{今日工作}
+\begin{itemize}
+  \item 为视觉检测帧增加可选的 \texttt{before\_capture} 回调。调用方可在采图前取得底盘地图位姿快照；\texttt{look}/\texttt{detect} 会将快照、检测结果和图像源时间戳关联，避免视觉推理完成后才读取底盘位姿而造成错配。
+  \item 完善胸前相机及双目测量到导航目标的转换校验：检查地图坐标系、时间同步、检测置信度、测量新鲜度、显式外参确认，以及抓图后底盘位移是否超过 2 厘米或转角超过 2 度。
+  \item 加固 rosbridge 目标提交流程：开始前及目标发送前检查导航状态、位姿和状态心跳；运动期间持续刷新目标，位姿或状态心跳中断时停止刷新。
+  \item 发现网页启动脚本会将普通导航目标看门狗设为关闭。导航本地副本现为 \texttt{/detected\_target\_pose} 增加独立的 2 秒看门狗，避免该设置影响视觉目标的掉线停车；同步更新导航说明和现场核验文档。
+  \item 当前项目的示波器画面已能由胸前相机识别，但左腕相机没有同时看到该目标；胸前相机深度/内参、相机到底盘外参、左臂 ID1 到底盘外参以及前进/转向映射仍未具备现场确认数据。转换接口因此不会自动生成可执行目标。
+\end{itemize}
+
+\section{下次计划}
+\begin{enumerate}[leftmargin=2em,itemsep=0.35em]
+  \item 在实验室确认摄像头摆位；若使用双目路径，让升降相机和腕相机同时看到同一目标。
+  \item 标定并记录相机或左臂 ID1 相对于底盘 \texttt{base\_link} 的固定变换；为胸前相机补齐独立内参和可靠测距来源。
+  \item 现场测量底盘初始地图位姿、线速度轴/符号与左转符号，确认仅有一个真机控制者，并检查导航目标看门狗参数。
+  \item 先用隔离仿真核验 rosbridge 目标、状态回读、取消与掉线停车；之后再在有人看护、低速短时条件下进行实机验证。
+  \item 将经过验证的检测/测距输出接入导航调度，并对运动后的目标位置与任务状态进行相机复核。
+\end{enumerate}
+
+\section{当前结论}
+今日完成的是本地离线接口和失败联锁的完善，不代表视觉到真实底盘的自主闭环已完成。所有现场标定和实机运动验证留待下一次到实验室后进行。
+\end{document}

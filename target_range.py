@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -677,7 +678,15 @@ def save_latest(report: dict) -> None:
 
 
 def load_latest(max_age_s: float | None = MAX_CACHE_AGE_S) -> dict | None:
-    """只读本任务缓存；无 task_id / 任务不符 / 过期一律视为无缓存。"""
+    """只读本任务缓存；任务不符、坏时间戳、未来时间戳或过期均视为无缓存。"""
+    max_age: float | None = None
+    if max_age_s is not None:
+        try:
+            max_age = float(max_age_s)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(max_age) or max_age < 0:
+            return None
     tid = current_task_id()
     for path in (CACHE_PATH, TMP_PATH):
         if not path.exists():
@@ -692,10 +701,18 @@ def load_latest(max_age_s: float | None = MAX_CACHE_AGE_S) -> dict | None:
         # 强制任务隔离：未开任务或 id 不一致 → 不用
         if not tid or not cached_tid or cached_tid != tid:
             continue
-        if max_age_s is not None:
-            age = time.time() - float(data.get("updated_at") or 0)
-            if age > max_age_s:
-                continue
+        updated_at = data.get("updated_at")
+        if isinstance(updated_at, bool):
+            continue
+        try:
+            updated_at_s = float(updated_at)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        age = time.time() - updated_at_s
+        if not math.isfinite(updated_at_s) or not math.isfinite(age) or age < 0:
+            continue
+        if max_age is not None and age > max_age:
+            continue
         return data
     return None
 

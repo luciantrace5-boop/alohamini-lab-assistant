@@ -417,10 +417,20 @@ def _normalize_detection(
     *,
     bbox_key: str = "bbox_norm",
 ) -> dict[str, Any]:
-    found = bool(raw.get("found", False))
-    confidence = min(1.0, max(0.0, float(raw.get("confidence", 0.0))))
+    found = raw.get("found") is True
+    confidence_raw = raw.get("confidence", 0.0)
+    confidence = 0.0
+    confidence_valid = not isinstance(confidence_raw, bool)
+    if confidence_valid:
+        try:
+            confidence = float(confidence_raw)
+        except (TypeError, ValueError, OverflowError):
+            confidence_valid = False
+    confidence_valid = (
+        confidence_valid and np.isfinite(confidence) and 0.0 <= confidence <= 1.0
+    )
     output: dict[str, Any] = {
-        "found": found,
+        "found": found and confidence_valid,
         "label": str(raw.get("label", "")),
         "confidence": confidence,
         "reason": str(raw.get("reason", "")),
@@ -429,19 +439,30 @@ def _normalize_detection(
     }
     if raw.get("landmark"):
         output["landmark"] = str(raw.get("landmark"))
+    if found and not confidence_valid:
+        output["reason"] = "置信度不是 [0,1] 内的有限数值"
+        return output
     bbox = raw.get(bbox_key)
-    if not found or not isinstance(bbox, list) or len(bbox) != 4:
+    if not output["found"] or not isinstance(bbox, list) or len(bbox) != 4:
         output["found"] = False
         output["reason"] = output["reason"] or "未得到有效目标框"
         return output
     try:
+        if any(isinstance(value, bool) for value in bbox):
+            raise ValueError("布尔值不能作为框坐标")
         left, top, right, bottom = [float(x) for x in bbox]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         output["found"] = False
         output["reason"] = "目标框不是数值"
         return output
-    left, right = sorted((max(0.0, min(1000.0, left)), max(0.0, min(1000.0, right))))
-    top, bottom = sorted((max(0.0, min(1000.0, top)), max(0.0, min(1000.0, bottom))))
+    if not np.isfinite([left, top, right, bottom]).all():
+        output["found"] = False
+        output["reason"] = "目标框包含非有限坐标"
+        return output
+    if not (0.0 <= left < right <= 1000.0 and 0.0 <= top < bottom <= 1000.0):
+        output["found"] = False
+        output["reason"] = "目标框越界或坐标顺序无效"
+        return output
     if right - left < 2 or bottom - top < 2:
         output["found"] = False
         output["reason"] = "目标框面积过小"
@@ -1664,7 +1685,7 @@ def localize_stereo_lift_geom(
         "found": bool(lift.get("found") and lift.get("pixel_center")),
         "landmark": landmark,
         "label": str(raw.get("label") or ""),
-        "confidence": float(raw.get("confidence") or lift.get("confidence") or 0.0),
+        "confidence": float(lift.get("confidence") or 0.0),
         "reason": str(raw.get("reason") or ""),
         "on_side": raw.get("on_side"),
         "on_feature": raw.get("on_feature"),
@@ -1830,11 +1851,17 @@ def localize_stereo_correspondence(
 def _uv_norm_to_px(uv_norm, width: int, height: int) -> list[float] | None:
     if not isinstance(uv_norm, (list, tuple)) or len(uv_norm) < 2:
         return None
+    if isinstance(uv_norm[0], bool) or isinstance(uv_norm[1], bool):
+        return None
     try:
         u_n, v_n = float(uv_norm[0]), float(uv_norm[1])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not (0.0 <= u_n <= 1000.0 and 0.0 <= v_n <= 1000.0):
+    if not (
+        np.isfinite([u_n, v_n]).all()
+        and 0.0 <= u_n <= 1000.0
+        and 0.0 <= v_n <= 1000.0
+    ):
         return None
     return [round(u_n * width / 1000.0, 1), round(v_n * height / 1000.0, 1)]
 
@@ -1847,11 +1874,21 @@ def _normalize_stereo_pair(
     wrist_height: int,
 ) -> dict[str, Any]:
     """把双图对应 JSON 拆成 lift/wrist 两个 detection。优先用 uv_norm 点。"""
+    confidence_raw = raw.get("confidence", 0.0)
+    confidence_valid = not isinstance(confidence_raw, bool)
+    try:
+        confidence = float(confidence_raw) if confidence_valid else 0.0
+    except (TypeError, ValueError, OverflowError):
+        confidence = 0.0
+        confidence_valid = False
+    confidence_valid = confidence_valid and np.isfinite(confidence) and 0.0 <= confidence <= 1.0
     base = {
-        "found": bool(raw.get("found", False)),
+        "found": raw.get("found") is True and confidence_valid,
         "label": str(raw.get("label", "")),
-        "confidence": raw.get("confidence", 0.0),
-        "reason": str(raw.get("reason", "")),
+        "confidence": confidence,
+        "reason": str(raw.get("reason", "")) or (
+            "双目置信度无效" if raw.get("found") is True and not confidence_valid else ""
+        ),
         "landmark": str(raw.get("landmark") or ""),
     }
     lift = _normalize_detection(
@@ -1896,7 +1933,7 @@ def _normalize_stereo_pair(
         "found": ok,
         "landmark": base["landmark"],
         "label": base["label"],
-        "confidence": min(1.0, max(0.0, float(base["confidence"] or 0.0))),
+        "confidence": confidence,
         "reason": base["reason"],
         "lift": lift,
         "wrist": wrist,
@@ -1908,12 +1945,20 @@ def _normalize_knob_column(
     raw: dict[str, Any], width: int, height: int, *, min_sep_px: float = 20.0
 ) -> dict[str, Any]:
     """把旋钮列 JSON 规范成按从上到下的检测列表，并检查相邻中心是否分开。"""
-    knobs_raw = raw.get("knobs") if isinstance(raw, dict) else None
-    if not bool(raw.get("found")) or not isinstance(knobs_raw, list) or not knobs_raw:
+    if not isinstance(raw, dict) or raw.get("found") is not True:
         return {
             "found": False,
             "knobs": [],
-            "reason": str((raw or {}).get("reason") or "未得到旋钮列"),
+            "reason": str(raw.get("reason") or "未得到旋钮列")
+            if isinstance(raw, dict)
+            else "旋钮列响应格式无效",
+        }
+    knobs_raw = raw.get("knobs")
+    if not isinstance(knobs_raw, list) or not knobs_raw:
+        return {
+            "found": False,
+            "knobs": [],
+            "reason": str(raw.get("reason") or "未得到有效旋钮列"),
         }
     normalized = []
     for item in knobs_raw:
@@ -1932,7 +1977,6 @@ def _normalize_knob_column(
         )
         if not piece.get("found"):
             continue
-        piece["order"] = int(item.get("order") or 0)
         piece["label_en"] = str(item.get("label_en") or "")
         piece["label_zh"] = str(item.get("label_zh") or "")
         normalized.append(piece)
@@ -2035,7 +2079,7 @@ def main() -> int:
         "--device",
         default=os.environ.get(
             "LIFT_CAMERA_DEVICE",
-            "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+            "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
         ),
     )
     parser.add_argument("--width", type=int, default=640)

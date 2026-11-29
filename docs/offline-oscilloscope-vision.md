@@ -6,8 +6,8 @@
 
 ## 本次改动
 
-新增 `detect_instruments.py`：复用 Hugging Face Transformers 的 Grounding DINO，
-固定提示 `oscilloscope.`，一批照片只加载一次模型。与聊天调度分开，不为每张照片
+`detect_instruments.py`：复用 Hugging Face Transformers 的 Grounding DINO，
+默认提示 `oscilloscope.`，也可用 `--target table` 评估 `table.` 桌子候选；一批照片只加载一次模型。与聊天调度分开，不为每张照片
 请求大模型规划。只从指定的本地目录加载模型，禁止自动下载、远程自定义代码，
 要求 safetensors 权重；失败不回退到付费 API。
 
@@ -87,6 +87,16 @@ python -X utf8 import_labelme.py annotations --output labels.json --sample-kind 
 python -X utf8 evaluate_detections.py labels.json predictions.json --confidence-min 0.3 --iou-min 0.5
 ```
 
+评估桌子候选时，用同一批照片独立标注桌子矩形框及无桌子样本，再分别运行：
+
+```bash
+python -X utf8 detect_instruments.py photos --model-dir /path/to/grounding-dino-tiny --run --target table --output table-predictions.json
+python -X utf8 import_labelme.py annotations --target 桌子 --sample-kind lab_photos --output table-labels.json
+python -X utf8 evaluate_detections.py table-labels.json table-predictions.json --confidence-min 0.3 --iou-min 0.5
+```
+
+模型输出中 `target` 为“桌子”，与标注导入的 `--target 桌子` 一致。阈值 `0.3` 仅为示例起点；按场景留出数据评估后再决定阈值。
+
 `0.3` 只是起始候选阈值，不代表 30% 准确率；应通过验证集调整，并记录阈值。
 识别入口的 `--threshold` 不能高于想评估的候选阈值，否则低分框已经被滤掉。
 不同模型的分数尺度不同，不应仅比较谁的分数大。
@@ -110,4 +120,16 @@ python -X utf8 evaluate_detections.py labels.json predictions.json --confidence-
 5. 到达后用新画面确认目标，再由现场人员验证非接触指出。当前输出始终
    `actionable=false`，没有接入机械臂或底盘。
 
+桌子类别模式仍是**离线候选框评估**，不是安全停车功能；未经桌沿/桌腿、遮挡、不同桌型和空场景的留出数据评估，不得接入底盘。视觉框也不能替代经验证的近距测距、急停或制动链路。
+
 这次代码和说明由 Codex 协助编写；需要结合实拍测试和组内复核后再考虑接入实机。
+
+## 2026-11-22 实际照片推理更新
+
+离线识别入口现已在隔离 Windows Python 3.13 CPU 环境加载固定官方 Grounding DINO Tiny 权重并完成真实照片推理（torch 2.15.0+cpu、transformers 4.57.1）。现场当前胸前相机帧能够检出示波器，confidence=0.474；另两张历史示波器照片为 0.564/0.660。门口负样本误报 confidence=0.348。四张探索样本不构成精度指标；0.4 仅能分开这批样本，不能作为已验证阈值。CPU 模型加载约 44.3 秒、后续中位推理约 7.5 秒，不适合实时导航。详情及 JSON：`outputs/2026-11-22-field-recheck/`。全部结果仍 `actionable=false`。下一阶段应采独立距离/视角正样本和相似设备/空场景负样本，确认导航 map 坐标/停止接口；安全接近仍受底盘方向、度量距离和实测制动条件阻塞。
+
+2026-11-22 桌面候选的同组探索显示，提示 `table.` 得到的框几乎覆盖示波器场景全图，且在门口负样本上仍误检桌子，无法定位桌沿（原始结果 `outputs/2026-11-22-field-recheck/table-candidates.json`）。因此通用 Grounding DINO 框不适合提供边缘/距离。用户随后确认最终示波器要放实验桌上、当前胸前相机太低而看不到桌面目标；本行先前提议的静态地面距离标定已被最终安装优先级取代。应先升高并固定最终相机姿态，再采新场景正/负样本并确定桌沿/近地感知；之后才开展距离标定与独立样本核验，不继续在这 4 张旧姿态图片上调提示词。
+
+### 树莓派模型运行时清点（2026-11-22）
+
+只读检查 LeRobot `.venv`：PyTorch 与 OpenCV 已安装，`torch.cuda.is_available()` 为 False；未发现 `ultralytics`、`transformers`、`onnxruntime`。本机 Windows 默认 Python 3.14 alpha 也没有这些 ML 包或可用 GPU，不能拿该默认解释器做边缘模型部署。当前离线 Grounding DINO 结果来自隔离的 Windows Python 3.13 CPU 环境；Pi 上尚不能直接复现，且其 CPU 性能未测。最终相机姿态固定前不据旧视角挑选/部署检测器；后续应在最终视角采新样本，再比较 Pi 端运行时与模型效果。

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import select
@@ -24,7 +25,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from chassis_yaw import chassis_yaw, ensure_lekiwi_host, stop_lekiwi_host
+from base_motion import BASE_CONTROLLER
+from chassis_yaw import ensure_lekiwi_host, stop_lekiwi_host
 
 _FULL_LOG = Path(os.environ.get("LAB_QA_FULL_LOG", "/tmp/lab_qa_full.log"))
 
@@ -37,6 +39,19 @@ def _detail_log(text: str) -> None:
             handle.write(line)
     except OSError:
         pass
+
+
+def _unix_ros_stamp() -> dict[str, int]:
+    """Return a ROS-shaped Unix timestamp for cross-process sample alignment.
+
+    This uses the host realtime clock. A bridge consumer must still verify that
+    the camera host clock is synchronized with the navigation host clock.
+    """
+    timestamp_ns = time.time_ns()
+    return {
+        "sec": timestamp_ns // 1_000_000_000,
+        "nanosec": timestamp_ns % 1_000_000_000,
+    }
 
 
 def _skill_status(name: str, result: dict[str, Any], seconds: float) -> str:
@@ -60,6 +75,9 @@ def _skill_status(name: str, result: dict[str, Any], seconds: float) -> str:
     if name == "knowledge":
         answer = str(result.get("answer") or "")
         head += f" 查到={len(answer)}字" if answer else " 无内容"
+    if name == "act" and isinstance(result.get("action_review"), dict):
+        review = result["action_review"]
+        head += f" 操作后复核={review.get('status', 'unknown')}"
     if name == "search":
         head += f" 找到={bool(result.get('found'))}"
         if result.get("yaw_deg") is not None:
@@ -85,6 +103,7 @@ def _skill_status(name: str, result: dict[str, Any], seconds: float) -> str:
     return head
 from lab.lift_axis_nudge import (
     nudge_direction,
+    plan_yaw_from_bbox,
     suggest_direction_from_bbox,
     suggest_yaw_from_bbox,
 )
@@ -103,7 +122,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 # 按 USB 序列号固定，避免 /dev/videoN 随插拔顺序漂移
 LIFT_DEVICE = os.environ.get(
     "LIFT_CAMERA_DEVICE",
-    "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+    "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
 )
 WRIST_DEVICE = os.environ.get(
     "CAMERA_DEVICE",
@@ -131,6 +150,32 @@ BUTTON_SWITCH_HINT = re.compile(r"按钮|按键|开关|翘板|POWER|可按区|�
 
 def user_wants_act(text: str) -> bool:
     return bool(OPEN_ACT_HINT.search(str(text or "")))
+
+
+_RETRY_ACTION = re.compile(r"重试|再试|再按|再操作|再来一次")
+_NEGATED_RETRY_ACTION = re.compile(
+    r"(?:不要|别|先别|暂时别|暂时不要|不必|不需要|不用|不想|不建议|不允许|不应该|不能|不可|无需|无须|先不|暂不|不再)"
+    r"(?:再)?(?:试|重试|按|操作|来一次)"
+)
+
+
+def user_explicitly_requests_retry(text: str) -> bool:
+    """Only affirmative retry clauses release the pending physical-action guard."""
+    for clause in re.split(
+        r"(?<=[，,。；;！？!?])|但是|不过|但|然后", str(text or "")
+    ):
+        if not _RETRY_ACTION.search(clause):
+            continue
+        if _NEGATED_RETRY_ACTION.search(clause):
+            continue
+        if re.search(r"[?？]|吗|嘛|要不要|是否|能不能|可不可以|该不该|需不需要", clause):
+            continue
+        if re.search(r"如果|要是|万一|等(?:到)?", clause) and not re.search(
+            r"现在|立刻|马上", clause
+        ):
+            continue
+        return True
+    return False
 
 
 USER_AFFIRM_TARGET = re.compile(
@@ -217,11 +262,17 @@ WRIST_AFTER = Path("/tmp/lift_to_left_view_debug/left_after_observe.jpg")
 PART_MIN_SEP_PX = float(os.environ.get("PART_MIN_SEP_PX", "55"))
 PART_MAX_IOU = float(os.environ.get("PART_MAX_IOU", "0.25"))
 # 底盘 search：先左转完 0/30/60/90，再回到 0 看右边 -30/-60/-90。单步 30°。
-SEARCH_YAW_WAYPOINTS_DEG = (0.0, 30.0, 60.0, 90.0, 0.0, -30.0, -60.0, -90.0)
 SEARCH_MAX_YAW_DEG = float(os.environ.get("SEARCH_MAX_YAW_DEG", "90"))
 SEARCH_STEP_DEG = float(os.environ.get("SEARCH_STEP_DEG", "30"))
 SEARCH_BEHIND_RE = re.compile(r"身后|背后|后面|后边|你后面|在后面")
-SEARCH_MIN_CONF = float(os.environ.get("SEARCH_MIN_CONF", "0.70"))
+# 任何由视觉框触发的底盘居中/升降纠偏，都要求高置信且框落在当前图像内。
+VISUAL_MOTION_MIN_CONF = float(os.environ.get("VISUAL_MOTION_MIN_CONF", "0.70"))
+# Motion decisions require detections derived from a recently captured frame.
+VISUAL_FRAME_MAX_AGE_S = float(os.environ.get("VISUAL_FRAME_MAX_AGE_S", "8.0"))
+# If distinct candidate boxes have nearly equal confidence, do not guess which one to move toward.
+VISUAL_MOTION_AMBIGUITY_MARGIN = float(
+    os.environ.get("VISUAL_MOTION_AMBIGUITY_MARGIN", "0.12")
+)
 # 升降台画面已居中后，底盘再额外偏航（度）：正=左转。center_view 固定再向右转 8°。
 CHASSIS_YAW_BIAS_DEG = float(os.environ.get("CHASSIS_YAW_BIAS_DEG", "-8"))
 SEARCH_AUTO_CENTER = os.environ.get("SEARCH_AUTO_CENTER", "1").strip() not in {
@@ -233,6 +284,90 @@ SEARCH_AUTO_CENTER = os.environ.get("SEARCH_AUTO_CENTER", "1").strip() not in {
 LIVE_IMAGE_DETAIL = os.environ.get("LIVE_IMAGE_DETAIL", "high")
 AUTO_LIVE_VIEWS = os.environ.get("LAB_QA_AUTO_LIVE_VIEWS", "1").strip() != "0"
 
+
+def _visual_motion_hits(
+    report: dict[str, Any],
+    width: int,
+    height: int,
+    *,
+    expected_camera: str = "lift",
+) -> list[dict[str, Any]]:
+    """Return only fresh, high-confidence detections with an in-frame pixel box."""
+    if not isinstance(report, dict) or report.get("ok") is not True:
+        return []
+    if report.get("camera") != expected_camera:
+        return []
+    if (
+        not math.isfinite(VISUAL_MOTION_MIN_CONF)
+        or not 0.0 <= VISUAL_MOTION_MIN_CONF <= 1.0
+        or not math.isfinite(VISUAL_FRAME_MAX_AGE_S)
+        or VISUAL_FRAME_MAX_AGE_S < 0.0
+        or not math.isfinite(VISUAL_MOTION_AMBIGUITY_MARGIN)
+        or not 0.0 <= VISUAL_MOTION_AMBIGUITY_MARGIN <= 1.0
+    ):
+        return []
+    if isinstance(report.get("frame_age_s"), bool):
+        return []
+    try:
+        frame_age_s = float(report.get("frame_age_s"))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return []
+    if (
+        not math.isfinite(frame_age_s)
+        or frame_age_s < 0
+        or frame_age_s > VISUAL_FRAME_MAX_AGE_S
+    ):
+        return []
+    results = report.get("results") if isinstance(report, dict) else None
+    accepted: list[dict[str, Any]] = []
+    for item in results or []:
+        if not isinstance(item, dict) or item.get("found") is not True:
+            continue
+        if isinstance(item.get("confidence"), bool):
+            continue
+        try:
+            confidence = float(item.get("confidence"))
+            box = item.get("bbox_px")
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            if any(isinstance(value, bool) for value in box):
+                continue
+            x0, y0, x1, y1 = (float(value) for value in box)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (
+            not math.isfinite(confidence)
+            or not 0.0 <= confidence <= 1.0
+            or confidence < VISUAL_MOTION_MIN_CONF
+        ):
+            continue
+        if not all(math.isfinite(value) for value in (x0, y0, x1, y1)):
+            continue
+        if x0 < 0 or y0 < 0 or x1 > width or y1 > height or x1 <= x0 or y1 <= y0:
+            continue
+        accepted.append(item)
+    accepted.sort(key=lambda item: float(item["confidence"]), reverse=True)
+    if len(accepted) > 1:
+        top = accepted[0]
+        top_box = [float(value) for value in top["bbox_px"]]
+        top_confidence = float(top["confidence"])
+        for other in accepted[1:]:
+            other_confidence = float(other["confidence"])
+            if top_confidence - other_confidence >= VISUAL_MOTION_AMBIGUITY_MARGIN:
+                continue
+            other_box = [float(value) for value in other["bbox_px"]]
+            ix0, iy0 = max(top_box[0], other_box[0]), max(top_box[1], other_box[1])
+            ix1, iy1 = min(top_box[2], other_box[2]), min(top_box[3], other_box[3])
+            intersection = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            top_area = (top_box[2] - top_box[0]) * (top_box[3] - top_box[1])
+            other_area = (other_box[2] - other_box[0]) * (other_box[3] - other_box[1])
+            overlap_fraction = intersection / min(top_area, other_area)
+            if overlap_fraction < 0.70:
+                report["motion_block_reason"] = "ambiguous_distinct_candidates"
+                report["motion_candidate_count"] = len(accepted)
+                return []
+    return accepted
+
 SYSTEM_PROMPT = """你是实验台具身助教的调度器。根据用户原话、本轮实时画面和技能回传，决定下一步。
 认不出仪器、控件或用户在问设备事实时，用 knowledge 查知识库，再根据回传回答。知识库是你的资料工具，不是动作步骤。
 只输出一个 JSON 对象，不要 Markdown，不要解释：
@@ -242,16 +377,19 @@ SYSTEM_PROMPT = """你是实验台具身助教的调度器。根据用户原话�
 }
 
 画面：
-- 每一轮决策前，程序已自动附带升降台(lift)与腕部(wrist)最新照片，并写明亮度。
+- 每一轮决策前，程序会尝试抓取升降台(lift)与腕部(wrist)新帧；meta 标明每路相机是实时成功、失败还是旧图回退。
+- 标为旧图的画面只供恢复上下文，不能据此报告当前目标位置或安排运动；实时取帧失败时先停下，不得用旧图替代。
 - 禁止为了「看一眼」再调用 look 或 show（会空转、浪费轮次）。直接根据附带图片理解现场。
 - look/show 仅兼容旧逻辑；调用也不再单独回传照片。
 
 推荐总流程（用户要找并打开光纤光源开关时按此编排，顺序硬性）：
 A. 看本轮附带的 lift + wrist 两张图：谁看不见目标，就必须先解决「让它看见」。
    · 升降台没看到：search。程序只在 search 开始时打开底盘服务，转到画面中心后才关闭，中间不要再开关。
-     先左转完 0°、30°、60°、90°，再回到 0° 转右边 -30°、-60°、-90°。看到后朝目标在画面里的那一侧再转 15°，搜索到此结束。画面正中由你在 search 之后自己加 center_view。
+     按 SEARCH_MAX_YAW_DEG 与单步上限先左后右搜索，默认是 0°、30°、60°、90°，再回到 0° 和 -30°、-60°、-90°。看到后可朝目标在画面里的那一侧微调最多 15°，但不能越过配置的总转角范围。搜索到此结束。画面正中由你在 search 之后自己加 center_view。
      用户明确说目标在身后/后面/背后：程序先转 180° 再按同样四档搜。
      四档都没找到：程序转回原朝向。这时 say 问「是不是在我身后？」且 skills 只能是 done，禁止马上再 search。
+     若搜索返回 yaw_state=unknown 或恢复原朝向失败，禁止继续安排底盘或机械臂动作；告知用户当前朝向无法确认并等待人工检查。
+   · 若技能回传 `motion_block_reason=ambiguous_distinct_candidates`，表示多个独立目标分数接近：不得任选其一，也不要把它说成没找到；向用户说明有多个候选并询问要找哪一个。
    · 腕相机没看到：必须 point 整机观察位（程序会动臂把腕相机转过去），禁止跳过 point 直接 act。
    · point 观察位连续失败：禁止同一轮空转反复 point；say 说明后 done，把话筒交回用户。
    · 测距缓存按任务隔离：新任务禁止读旧 target_range；须对本任务开关重新双目后再 act。
@@ -324,7 +462,14 @@ E. act 前必须先 range 测距。act 内再用这次距离决定要不要底�
 14. 双目交会：act 靠测距前，say/技能编排必须保证 lift 与 wrist 都能看到目标；
     任一相机看不到就先 search 或 point，不要盲目前探。
     测距 target 用你锁定的那个控件名。不要让定位器去框旁边的印刷字或显示屏。
-15. 多轮对话意图分流（硬性）：
+15. 机械臂动作后的视觉复核（硬性）：
+   · act 返回的 ok 只表示控制流程结束，不能据此宣称目标已改变。
+   · press/push/flip/twist 会在夹爪已到位并完成接触定位后、首次改变目标状态前，抓取基准图；动作管道结束后抓取同一摄像头的新图，再由视觉模型比较。
+   · 只有 action_review.status=verified 且有直接可见证据，才能说已确认完成；其他状态都应明确说尚未确认。
+   · 复核不确定、失败或未验证时，不要在后续技能回合自动重复 act；只有用户肯定地明确要求重试才允许再次执行，而且每个用户轮次最多消费一次重试授权。否定句（如“不要再试”）和条件句（如“如果失败再试”）不解除待复核标记。已视觉确认的同一目标同一动作在本轮只执行一次；要再做必须由用户开启新一轮操作。
+   · act 后同批次的 done 会延后到下一轮实时画面复核之后。
+   · 纯 approach/靠近不改变目标状态，程序标记为 not_applicable；只能汇报到位流程结果，不可声称开关状态已改变。
+16. 多轮对话意图分流（硬性）：
    · 是否 act 由你决定，程序不再因为用户没说「打开/关闭」就拦截。
    · 每次 act 之前必须先 range。没测距不要 act。
    · 用户只说「找/看看/在哪」时，找到后可以 say 汇报并提问，也可以在 range 成功后自己 act。
@@ -333,7 +478,7 @@ E. act 前必须先 range 测距。act 内再用这次距离决定要不要底�
      若本帧 live detect 丢失（常见于观察位失败后臂挡视野/看地）：say 说明「刚才找到过，当前视野丢了」，
      再 search/center_view 恢复升降视野，然后补完成 point，再 act。不要假装第一次找。
      若 observe 已成功且缓存仍在：不要无故重新 search，直接确认地标后 act。
-16. 定位器（detect / 观察位 VLM）可能把目标认成别的，或说「不是目标」。你看实时画面，可以不采信它：
+17. 定位器（detect / 观察位 VLM）可能把目标认成别的，或说「不是目标」。你看实时画面，可以不采信它：
    · 你认为画面里就是用户要的，定位器说不是：先 say 问用户「画面里这个是不是你要的？」并 done，等用户回复。
    · 用户明确说「就是这个 / 就是目标 / 你认错了」之后：你有权相信用户。下一轮 detect 带
      hint（你看到的外观和大概位置）和 trust_user=true。
@@ -716,8 +861,22 @@ class LabQaAgent:
         self.execute_point = execute_point
         self.allow_search = allow_search
         self.frames: dict[str, bytes] = {}
+        self.frame_captured_at: dict[str, float] = {}
+        # Unix wall-clock stamps let a future rosbridge adapter compare camera
+        # capture time with the navigation node's PoseStamped source time.
+        self.frame_source_stamp: dict[str, dict[str, int]] = {}
+        # Optional map-pose snapshots are captured immediately before a frame
+        # when a navigation bridge callback is explicitly supplied.
+        self.frame_map_pose_snapshot: dict[str, dict[str, Any]] = {}
         self.last_camera = "lift"
         self.detections: dict[str, dict[str, Any]] = {}
+        self.detection_captured_at: dict[str, float] = {}
+        self.user_turn_serial = 0
+        self.verified_act_signatures: set[tuple[str, str, str]] = set()
+        self.retry_authorization_used = False
+        self.last_range_target = ""
+        self.last_range_captured_at: float | None = None
+        self.last_range_user_turn: int | None = None
         self.search_count = 0
         self.user_text = ""
         self.allow_unprompted_search = False
@@ -734,12 +893,112 @@ class LabQaAgent:
         self._realign_fail: dict[str, int] = {}
         self.user_target_affirmation = ""
         self.scheduler_vision_hint = ""
+        self.action_review_pending_path = Path(
+            os.environ.get("ACT_REVIEW_PENDING_FILE", "/tmp/alohamini_action_review_pending.json")
+        )
+        self.action_review_pending = self._load_action_review_pending()
+
+    def _load_action_review_pending(self) -> bool:
+        try:
+            return self.action_review_pending_path.exists()
+        except OSError:
+            # If the marker cannot be inspected, fail closed.
+            return True
+
+    def _create_action_review_pending(self, *, target: str, verb: str) -> bool:
+        """Create a per-host exclusive marker before a physical act command."""
+        path = self.action_review_pending_path
+        created = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "phase": "executing",
+                "pid": os.getpid(),
+                "target": target,
+                "verb": verb,
+                "started_at": time.time(),
+            }
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            created = True
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+                handle.write("\n")
+            self.action_review_pending = True
+            return True
+        except FileExistsError:
+            self.action_review_pending = True
+            return False
+        except OSError:
+            if created:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.action_review_pending = True
+            return False
+
+    def _set_action_review_phase(self, phase: str) -> bool:
+        path = self.action_review_pending_path
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return False
+            payload["phase"] = phase
+            payload["updated_at"] = time.time()
+            temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            temp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+            os.replace(temp, path)
+            return True
+        except (OSError, json.JSONDecodeError):
+            return False
+
+    def _clear_action_review_pending(self) -> bool:
+        path = self.action_review_pending_path
+        try:
+            if path.exists():
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    return False
+                if payload.get("phase") == "executing":
+                    pid = payload.get("pid")
+                    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        except (PermissionError, OSError):
+                            self.action_review_pending = True
+                            return False
+                        else:
+                            self.action_review_pending = True
+                            return False
+                    else:
+                        return False
+                path.unlink(missing_ok=True)
+            self.action_review_pending = False
+            return True
+        except (OSError, json.JSONDecodeError):
+            self.action_review_pending = True
+            return False
 
     def reset_turn(self, user_text: str) -> None:
         """单次 utterance 的冷启动：清空观察状态。多轮聊天请用 begin_user_turn。"""
         self.user_text = user_text
+        self.verified_act_signatures.clear()
+        self.retry_authorization_used = False
         self.frames.clear()
+        self.frame_captured_at.clear()
+        self.frame_source_stamp.clear()
+        self.frame_map_pose_snapshot.clear()
         self.detections.clear()
+        self.detection_captured_at.clear()
+        self.last_range_target = ""
+        self.last_range_captured_at = None
+        self.last_range_user_turn = None
         self.search_count = 0
         self.last_camera = "lift"
         self.allow_unprompted_search = False
@@ -775,8 +1034,172 @@ class LabQaAgent:
             self._publish_vision_override()
             print(f"用户确认目标，后续可不采信定位器否定：{self.user_target_affirmation}", flush=True)
 
+    def _review_executed_action(
+        self,
+        camera: str,
+        before_jpeg: bytes,
+        before_age_s: float,
+        target: str,
+        verb: str,
+        intent: str | None,
+    ) -> dict[str, Any]:
+        """用操作前后新图核对可见变化；失败或不确定时绝不自动重做。"""
+        try:
+            max_age = float(os.environ.get("ACT_REVIEW_MAX_FRAME_AGE_S", "8"))
+            min_conf = float(os.environ.get("ACT_REVIEW_MIN_CONF", "0.80"))
+        except (TypeError, ValueError):
+            return {
+                "status": "unavailable",
+                "reason": "视觉复核阈值配置不是有效数字",
+                "camera": camera,
+            }
+        if (
+            not math.isfinite(max_age)
+            or max_age < 0
+            or not math.isfinite(min_conf)
+            or not 0.0 <= min_conf <= 1.0
+        ):
+            return {
+                "status": "unavailable",
+                "reason": "视觉复核阈值超出有效范围",
+                "camera": camera,
+                "max_frame_age_s": max_age,
+                "min_confidence": min_conf,
+            }
+        if (
+            not before_jpeg
+            or not math.isfinite(before_age_s)
+            or before_age_s < 0.0
+            or before_age_s > max_age
+        ):
+            return {
+                "status": "unavailable",
+                "reason": "操作前画面缺失或已过期，无法可靠比较",
+                "camera": camera,
+                "before_age_s": before_age_s,
+            }
+        before_light = jpeg_brightness(before_jpeg)
+        if before_light.get("too_dark") or before_light.get("too_bright"):
+            return {
+                "status": "uncertain",
+                "reason": "操作前画面亮度超出视觉复核范围",
+                "camera": camera,
+                "brightness": before_light.get("mean"),
+                "before_age_s": before_age_s,
+            }
+        post = self.look(camera)
+        if not post.get("ok") or not self.frames.get(camera):
+            return {
+                "status": "unavailable",
+                "reason": "操作后相机取帧失败，无法核对结果",
+                "camera": camera,
+                "capture_error": post.get("error"),
+                "before_age_s": before_age_s,
+            }
+        if post.get("too_dark") or post.get("too_bright"):
+            return {
+                "status": "uncertain",
+                "reason": "操作后画面亮度超出视觉复核范围",
+                "camera": camera,
+                "brightness": post.get("mean"),
+                "before_age_s": before_age_s,
+            }
+        after_jpeg = self.frames[camera]
+        after_age_s = time.monotonic() - self.frame_captured_at.get(camera, 0.0)
+        if not math.isfinite(after_age_s) or after_age_s < 0.0 or after_age_s > max_age:
+            return {
+                "status": "unavailable",
+                "reason": "操作后画面过期，无法可靠比较",
+                "camera": camera,
+                "before_age_s": before_age_s,
+                "after_age_s": after_age_s,
+            }
+        url = os.environ.get("VISION_API_URL", "").rstrip("/")
+        key = os.environ.get("VISION_API_KEY", "")
+        model = (
+            os.environ.get("ACT_REVIEW_MODEL")
+            or os.environ.get("LAB_QA_SCHEDULER_MODEL")
+            or os.environ.get("VISION_SCHEDULER_MODEL")
+            or os.environ.get("VISION_MODEL")
+            or ""
+        )
+        if not url or not key or not model:
+            return {
+                "status": "unavailable",
+                "reason": "视觉复核 API 未配置",
+                "camera": camera,
+                "before_age_s": before_age_s,
+                "after_age_s": after_age_s,
+            }
+        endpoint = url if url.endswith("/chat/completions") else f"{url}/chat/completions"
+        if intent == "open":
+            expected_state = "目标处于打开/ON状态，并能指出画面里的直接证据"
+        elif intent == "close":
+            expected_state = "目标处于关闭/OFF状态，并能指出画面里的直接证据"
+        else:
+            expected_state = "目标出现与该动作相符的明确状态变化，并能指出前后差异"
+        prompt = f"""比较同一摄像头操作前后两张实验台画面，只判断可见证据。
+操作：对目标 {target!r} 执行 {verb!r}，意图={intent or '未指定'}。
+第一张是接触前基准图，第二张是动作管道结束后的新图。预期结果：{expected_state}。
+必须判断预期状态是否成立，而不是仅判断两张图是否不同。
+不能仅凭夹爪位置、视角/光照变化、动作流程成功或目标被遮挡推断成功；被遮挡、状态不清、变化细微或证据矛盾都算 uncertain。
+只输出 JSON：{{"status":"verified|not_verified|uncertain","confidence":0.0,"evidence":"简述支持或否定预期状态的直接可见证据"}}。
+仅当后图直接显示预期状态，且前图与后图的差异支持这次操作确实造成该状态时，status 才能为 verified。"""
+        try:
+            review = _vision_chat(
+                endpoint,
+                key,
+                model,
+                prompt,
+                before_jpeg,
+                extra_jpegs=[after_jpeg],
+                image_labels=("操作前", "操作后"),
+                max_tokens=300,
+            )
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "reason": f"视觉复核请求失败：{exc}",
+                "camera": camera,
+                "before_age_s": before_age_s,
+                "after_age_s": after_age_s,
+            }
+        status = str(review.get("status") or "uncertain").strip().lower()
+        confidence_raw = review.get("confidence", 0.0)
+        try:
+            confidence = float(confidence_raw)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        evidence = str(review.get("evidence") or "").strip()
+        if status not in {"verified", "not_verified", "uncertain"}:
+            status = "uncertain"
+        if (
+            isinstance(confidence_raw, bool)
+            or not math.isfinite(confidence)
+            or not 0.0 <= confidence <= 1.0
+            or confidence < min_conf
+            or (status == "verified" and not evidence)
+        ):
+            status = "uncertain"
+        return {
+            "status": status,
+            "confidence": confidence,
+            "evidence": evidence,
+            "camera": camera,
+            "model": model,
+            "before_age_s": before_age_s,
+            "after_age_s": after_age_s,
+        }
+
     def begin_user_turn(self, user_text: str, *, keep_context: bool = False) -> None:
         """多轮聊天：保留 observe/search 进度，只换本轮用户话。"""
+        self.user_turn_serial += 1
+        self.verified_act_signatures.clear()
+        self.retry_authorization_used = False
+        # Range is a per-user-turn precondition for real act, even if camera/arm context persists.
+        self.last_range_target = ""
+        self.last_range_captured_at = None
+        self.last_range_user_turn = None
         self.user_text = user_text
         self.pending_images = []
         self.allow_unprompted_search = False
@@ -790,16 +1213,28 @@ class LabQaAgent:
             return self.wrist_device
         return self.lift_device
 
-    def refresh_live_views(self) -> dict[str, Any]:
+    def refresh_live_views(self, *, before_capture=None) -> dict[str, Any]:
         """每轮调度前抓升降+腕最新帧，写入 self.frames；不产生 skill 回传问答。"""
         views: list[dict[str, Any]] = []
         for camera in ("lift", "wrist"):
             try:
+                pose_snapshot = before_capture() if callable(before_capture) else None
                 jpeg = capture_jpeg(self._device(camera), self.width, self.height)
             except Exception as exc:
+                # Do not leave a previous frame tagged as though it were this round's live image.
+                self.frames.pop(camera, None)
+                self.frame_captured_at.pop(camera, None)
+                self.frame_source_stamp.pop(camera, None)
+                self.frame_map_pose_snapshot.pop(camera, None)
                 views.append({"camera": camera, "ok": False, "error": str(exc)})
                 continue
             self.frames[camera] = jpeg
+            self.frame_captured_at[camera] = time.monotonic()
+            self.frame_source_stamp[camera] = _unix_ros_stamp()
+            if isinstance(pose_snapshot, dict):
+                self.frame_map_pose_snapshot[camera] = dict(pose_snapshot)
+            else:
+                self.frame_map_pose_snapshot.pop(camera, None)
             light = jpeg_brightness(jpeg)
             views.append(
                 {
@@ -819,29 +1254,46 @@ class LabQaAgent:
                         "camera": "wrist",
                         "ok": True,
                         "bytes": len(wrist_jpeg),
-                        "source": "observe_file",
+                        "source": "observe_file_stale",
+                        "stale": True,
                         **jpeg_brightness(wrist_jpeg),
                     }
                 )
         self.last_camera = "wrist" if self.observe_ready and "wrist" in self.frames else "lift"
-        meta = {"ok": any(v.get("ok") for v in views), "views": views}
+        meta = {
+            "ok": any(v.get("ok") and not v.get("stale") for v in views),
+            "views": views,
+        }
         self.last_live_meta = meta
         return meta
 
-    def look(self, camera: str) -> dict[str, Any]:
+    def look(self, camera: str, *, before_capture=None) -> dict[str, Any]:
         if camera not in {"lift", "wrist"}:
             return {"ok": False, "skill": "look", "error": f"未知摄像头 {camera}"}
         try:
+            pose_snapshot = before_capture() if callable(before_capture) else None
             jpeg = capture_jpeg(self._device(camera), self.width, self.height)
         except Exception as exc:
+            self.frames.pop(camera, None)
+            self.frame_captured_at.pop(camera, None)
+            self.frame_source_stamp.pop(camera, None)
+            self.frame_map_pose_snapshot.pop(camera, None)
             return {"ok": False, "skill": "look", "camera": camera, "error": str(exc)}
         self.frames[camera] = jpeg
+        self.frame_captured_at[camera] = time.monotonic()
+        self.frame_source_stamp[camera] = _unix_ros_stamp()
+        if isinstance(pose_snapshot, dict):
+            self.frame_map_pose_snapshot[camera] = dict(pose_snapshot)
+        else:
+            self.frame_map_pose_snapshot.pop(camera, None)
         self.last_camera = camera
         light = jpeg_brightness(jpeg)
         result = {
             "ok": True,
             "skill": "look",
             "camera": camera,
+            "stamp": dict(self.frame_source_stamp[camera]),
+            "base_pose_map_snapshot": self.frame_map_pose_snapshot.get(camera),
             "bytes": len(jpeg),
             "note": "兼容保留：画面已在每轮自动附带，无需 look。",
             **light,
@@ -857,16 +1309,42 @@ class LabQaAgent:
         *,
         hint: str = "",
         trust_user: bool = False,
+        before_capture=None,
     ) -> dict[str, Any]:
         names = [str(x).strip() for x in objects if str(x).strip()]
         if not names:
             return {"ok": False, "skill": "detect", "error": "detect 缺少 objects"}
         cam = camera or self.last_camera
-        if cam not in self.frames:
-            look = self.look(cam)
+        captured_at = self.frame_captured_at.get(cam)
+        max_age = VISUAL_FRAME_MAX_AGE_S
+        now = time.monotonic()
+        if not math.isfinite(max_age) or max_age < 0:
+            return {
+                "ok": False,
+                "skill": "detect",
+                "camera": cam,
+                "error": "视觉帧新鲜度阈值配置无效，拒绝使用相机画面",
+                "results": [],
+            }
+        frame_is_fresh = (
+            captured_at is not None
+            and math.isfinite(captured_at)
+            and 0.0 <= now - captured_at <= max_age
+        )
+        if cam not in self.frames or not frame_is_fresh or callable(before_capture):
+            look = self.look(cam, before_capture=before_capture)
             if not look.get("ok"):
                 return look
         jpeg = self.frames[cam]
+        frame_captured_at = self.frame_captured_at.get(cam)
+        frame_source_stamp = self.frame_source_stamp.get(cam)
+        frame_map_pose_snapshot = self.frame_map_pose_snapshot.get(cam)
+
+        def frame_age_s() -> float | None:
+            if frame_captured_at is None:
+                return None
+            return max(0.0, time.monotonic() - frame_captured_at)
+
         light = jpeg_brightness(jpeg)
         if light.get("too_dark"):
             return {
@@ -874,6 +1352,7 @@ class LabQaAgent:
                 "skill": "detect",
                 "camera": cam,
                 "error": "画面过暗，无法可靠识别",
+                "frame_age_s": frame_age_s(),
                 **light,
                 "results": [
                     {"found": False, "query": query, "camera": cam, "reason": "画面过暗，无法可靠识别"}
@@ -938,6 +1417,7 @@ class LabQaAgent:
                     "query": query,
                     "camera": cam,
                     "error": str(exc),
+                    "frame_age_s": frame_age_s(),
                 }
                 if prior:
                     miss["prior_hit"] = prior
@@ -949,9 +1429,18 @@ class LabQaAgent:
                 continue
             detection["query"] = query
             detection["camera"] = cam
+            detection["frame_age_s"] = frame_age_s()
+            if frame_source_stamp is not None:
+                detection["stamp"] = dict(frame_source_stamp)
+            if frame_map_pose_snapshot is not None:
+                detection["base_pose_map_snapshot"] = dict(frame_map_pose_snapshot)
             if detection.get("found") and detection.get("pixel_center"):
                 detection["side"] = _side_word(float(detection["pixel_center"][0]), self.width)
                 self.detections[query] = detection
+                if frame_captured_at is not None and math.isfinite(frame_captured_at):
+                    self.detection_captured_at[query] = frame_captured_at
+                else:
+                    self.detection_captured_at.pop(query, None)
             elif prior:
                 detection["prior_hit"] = prior
                 detection["note"] = (
@@ -961,7 +1450,17 @@ class LabQaAgent:
                 )
                 # 保留旧缓存，不因单帧抖动抹掉
             results.append(detection)
-        return {"ok": True, "skill": "detect", "camera": cam, "results": results}
+        return {
+            "ok": True,
+            "skill": "detect",
+            "camera": cam,
+            "frame_age_s": frame_age_s(),
+            "stamp": None if frame_source_stamp is None else dict(frame_source_stamp),
+            "base_pose_map_snapshot": (
+                None if frame_map_pose_snapshot is None else dict(frame_map_pose_snapshot)
+            ),
+            "results": results,
+        }
 
     def show(self, camera: str) -> dict[str, Any]:
         """兼容：不再把照片塞进 pending 另开问答；刷新该相机帧即可。"""
@@ -988,15 +1487,53 @@ class LabQaAgent:
         }
 
     def _hit(self, target: str) -> dict[str, Any] | None:
-        """只认同名或更具体的框。不许用「电源」顶替「电压旋钮」。"""
-        if target in self.detections and self.detections[target].get("found"):
-            return self.detections[target]
+        """只返回同名或更具体且新鲜的检测框，避免旧框驱动定位运动。"""
+        try:
+            max_age = float(VISUAL_FRAME_MAX_AGE_S)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(max_age) or max_age < 0:
+            return None
+
+        def fresh(query: str) -> bool:
+            captured_at = self.detection_captured_at.get(query)
+            if captured_at is None or not math.isfinite(captured_at):
+                return False
+            age = time.monotonic() - captured_at
+            return math.isfinite(age) and 0.0 <= age <= max_age
+
+        def usable(query: str) -> dict[str, Any] | None:
+            detection = self.detections.get(query)
+            if not isinstance(detection, dict) or not detection.get("found") or not fresh(query):
+                return None
+            camera = detection.get("camera")
+            if camera not in {"lift", "wrist"}:
+                return None
+            captured_at = self.detection_captured_at.get(query)
+            age = time.monotonic() - captured_at if captured_at is not None else math.inf
+            checked = _visual_motion_hits(
+                {
+                    "ok": True,
+                    "camera": camera,
+                    "frame_age_s": age,
+                    "results": [detection],
+                },
+                self.width,
+                self.height,
+                expected_camera=camera,
+            )
+            return checked[0] if checked else None
+
+        direct = usable(target)
+        if direct is not None:
+            return direct
         for query, detection in self.detections.items():
-            if not detection.get("found"):
+            candidate = usable(query)
+            if candidate is None:
                 continue
             label = str(detection.get("label") or "")
             if target == label or (label and target in label) or (query and target in query and target != query):
-                return detection
+                return candidate
         return None
 
     def _prefer_camera_for_target(self, target: str) -> str:
@@ -1052,6 +1589,10 @@ class LabQaAgent:
         if not wrist_jpeg:
             return
         self.frames["wrist"] = wrist_jpeg
+        self.frame_captured_at["wrist"] = time.monotonic()
+        # WRIST_AFTER is a file without a trusted source timestamp. It may be
+        # useful for arm context, but must not enter a time-synchronized nav goal.
+        self.frame_source_stamp.pop("wrist", None)
         self.last_camera = "wrist"
         self.observe_ready = True
         self.observe_parent = parent
@@ -1174,10 +1715,20 @@ class LabQaAgent:
         used_prior = False
         for name in aliases:
             detected = self.detect([name], "lift")
-            for item in detected.get("results") or []:
-                if item.get("found") and item.get("pixel_center"):
-                    hit = item
-                    break
+            hits = _visual_motion_hits(detected, self.width, self.height)
+            if hits:
+                hit = hits[0]
+            elif detected.get("motion_block_reason") == "ambiguous_distinct_candidates":
+                return {
+                    "ok": False,
+                    "skill": "point",
+                    "stage": "observe_parent",
+                    "target": requested,
+                    "motion_target": parent,
+                    "blocked": True,
+                    "error": "升降画面有多个相似候选，无法安全选择观察位目标；请用户确认具体目标。",
+                    "detect": detected,
+                }
             if hit:
                 break
         if not hit:
@@ -1304,6 +1855,50 @@ class LabQaAgent:
                 "target": target,
                 "error": "没有腕部近景，请先完成第一段 point 整机。",
             }
+        captured_at = self.frame_captured_at.get("wrist")
+        max_age = VISUAL_FRAME_MAX_AGE_S
+        frame_age = (
+            time.monotonic() - captured_at if captured_at is not None else math.inf
+        )
+        if (
+            not math.isfinite(max_age)
+            or max_age < 0
+        ):
+            return {
+                "ok": False,
+                "skill": "point",
+                "stage": "point_part",
+                "target": target,
+                "camera": "wrist",
+                "frame_age_s": frame_age if math.isfinite(frame_age) else None,
+                "error": "腕部视觉帧新鲜度阈值无效，不能用于旋钮定位运动。",
+            }
+        if not math.isfinite(frame_age) or frame_age < 0 or frame_age > max_age:
+            fresh = self.look("wrist")
+            if not fresh.get("ok"):
+                return {
+                    "ok": False,
+                    "skill": "point",
+                    "stage": "point_part",
+                    "target": target,
+                    "camera": "wrist",
+                    "frame_age_s": frame_age if math.isfinite(frame_age) else None,
+                    "error": f"腕部实时画面无法刷新；旧观察照片不能用于旋钮定位运动：{fresh.get('error')}",
+                }
+            captured_at = self.frame_captured_at.get("wrist")
+            frame_age = (
+                time.monotonic() - captured_at if captured_at is not None else math.inf
+            )
+            if not math.isfinite(frame_age) or frame_age < 0 or frame_age > max_age:
+                return {
+                    "ok": False,
+                    "skill": "point",
+                    "stage": "point_part",
+                    "target": target,
+                    "camera": "wrist",
+                    "frame_age_s": frame_age if math.isfinite(frame_age) else None,
+                    "error": "腕部新帧仍超出允许时效，已停止旋钮定位运动。",
+                }
 
         def _column_match(jpeg: bytes) -> tuple[dict[str, Any], dict[str, Any] | None]:
             raw = _vision_request_knob_column(jpeg)
@@ -1498,11 +2093,12 @@ class LabQaAgent:
         if "wrist" in self.frames:
             try:
                 probe = self.detect([target], "wrist")
-                hits = [
-                    x
-                    for x in (probe.get("results") or [])
-                    if isinstance(x, dict) and x.get("found") and x.get("pixel_center")
-                ]
+                hits = _visual_motion_hits(
+                    probe,
+                    self.width,
+                    self.height,
+                    expected_camera="wrist",
+                )
             except Exception:
                 hits = []
             if hits:
@@ -1637,8 +2233,25 @@ class LabQaAgent:
         return self._point_stage1_parent(target, target)
 
     def _search_yaw_waypoints(self, origin_deg: float = 0.0) -> list[float]:
-        """先左转 0/30/60/90，再经 0 转到右边 -30/-60/-90。"""
-        return [round(float(origin_deg) + yaw, 3) for yaw in SEARCH_YAW_WAYPOINTS_DEG]
+        """按配置的总范围与底盘单步上限生成左右搜索航点。"""
+        max_yaw = float(SEARCH_MAX_YAW_DEG)
+        configured_step = float(SEARCH_STEP_DEG)
+        controller_step = float(os.environ.get("SEARCH_MAX_STEP_DEG", "30"))
+        if not math.isfinite(max_yaw) or not 0.0 < max_yaw <= 180.0:
+            raise ValueError("SEARCH_MAX_YAW_DEG 必须在 (0, 180] 内")
+        if not math.isfinite(configured_step) or configured_step <= 0.0:
+            raise ValueError("SEARCH_STEP_DEG 必须为正的有限数值")
+        if not math.isfinite(controller_step) or controller_step <= 0.0:
+            raise ValueError("SEARCH_MAX_STEP_DEG 必须为正的有限数值")
+        step = min(configured_step, controller_step)
+        positive: list[float] = []
+        angle = step
+        while angle < max_yaw:
+            positive.append(round(angle, 3))
+            angle += step
+        positive.append(round(max_yaw, 3))
+        relative = [0.0, *positive, 0.0, *[-angle for angle in positive]]
+        return [round(float(origin_deg) + yaw, 3) for yaw in relative]
 
     def search(self, target: str) -> dict[str, Any]:
         if not target:
@@ -1672,6 +2285,7 @@ class LabQaAgent:
         current_yaw = 0.0
         height_offset = 0.0
         found_hit: dict[str, Any] | None = None
+        ambiguous_seen = False
         lift_height_moved = False
         result_returned = False
         result_return_error = ""
@@ -1680,13 +2294,18 @@ class LabQaAgent:
             dry = False
 
         # 硬性：当前升降台已看到 → 绝不启 lekiwi / 转底盘 / 归零升降柱
-        self.look("lift")
+        pre_look = self.look("lift")
+        if not pre_look.get("ok"):
+            return {
+                "ok": False,
+                "skill": "search",
+                "target": target,
+                "scanned": False,
+                "error": f"搜索前无法取得升降相机新帧：{pre_look.get('error')}",
+            }
         pre = self.detect([target], "lift")
-        pre_hit = None
-        for item in pre.get("results") or []:
-            if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF:
-                pre_hit = item
-                break
+        pre_hits = _visual_motion_hits(pre, self.width, self.height)
+        pre_hit = pre_hits[0] if pre_hits else None
         if pre_hit:
             print(
                 f"search 短路：升降台当前帧已看到 {target!r} "
@@ -1728,13 +2347,20 @@ class LabQaAgent:
         # 注意：lekiwi 启动会把升降柱 home 到 0mm，故仅在确认当前帧没有目标后才启动
         def _yaw_to(target_yaw: float) -> None:
             nonlocal current_yaw
+            command_step = min(
+                float(SEARCH_STEP_DEG),
+                float(os.environ.get("SEARCH_MAX_STEP_DEG", "30")),
+            )
+            if not math.isfinite(command_step) or command_step <= 0.0:
+                raise ValueError("搜索偏航单步上限必须为正的有限数值")
             while abs(target_yaw - current_yaw) >= 0.5:
                 step = float(target_yaw - current_yaw)
-                step = max(-SEARCH_STEP_DEG, min(SEARCH_STEP_DEG, step))
-                chassis_yaw(step, manage_lekiwi=False)
+                step = max(-command_step, min(command_step, step))
+                BASE_CONTROLLER.turn_signed(step, manage_host=False)
                 current_yaw = round(current_yaw + step, 3)
 
         if not dry:
+            BASE_CONTROLLER.validate_turn_mapping()
             ensure_lekiwi_host()
         try:
             if behind and abs(origin_deg - current_yaw) >= 0.5:
@@ -1781,22 +2407,39 @@ class LabQaAgent:
                                 "steps": steps_log,
                             }
                     look = self.look("lift")
+                    if not look.get("ok"):
+                        try:
+                            if not dry and abs(current_yaw) >= 0.5:
+                                _yaw_to(0.0)
+                        except Exception:
+                            pass
+                        return {
+                            "ok": False,
+                            "skill": "search",
+                            "target": target,
+                            "scanned": True,
+                            "error": f"转向后无法取得升降相机新帧：{look.get('error')}",
+                            "yaw_deg": current_yaw,
+                            "steps": steps_log,
+                        }
                     detected = self.detect([target], "lift")
-                    hit = None
-                    for item in detected.get("results") or []:
-                        if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF:
-                            hit = item
-                            break
+                    hits = _visual_motion_hits(detected, self.width, self.height)
+                    ambiguous_seen = ambiguous_seen or (
+                        detected.get("motion_block_reason") == "ambiguous_distinct_candidates"
+                    )
+                    hit = hits[0] if hits else None
                     step_rec = {
                         "yaw_deg": current_yaw,
                         "height_offset_mm": height_offset,
                         "move": move,
+                        "frame_age_s": detected.get("frame_age_s"),
                         "look": {
                             "ok": look.get("ok"),
                             "mean": look.get("mean"),
                             "too_dark": look.get("too_dark"),
                         },
                         "detect": detected.get("results"),
+                        "motion_block_reason": detected.get("motion_block_reason"),
                         "found": bool(hit),
                     }
                     steps_log.append(step_rec)
@@ -1811,13 +2454,27 @@ class LabQaAgent:
                 if found_hit:
                     break
             if found_hit and not dry:
-                found_hit, reveal_yaw = self._search_reveal(
-                    target,
-                    found_hit,
-                    current_yaw,
-                    _yaw_to,
-                )
-                current_yaw = reveal_yaw
+                try:
+                    found_hit, reveal_yaw = self._search_reveal(
+                        target,
+                        found_hit,
+                        current_yaw,
+                        _yaw_to,
+                        origin_yaw=origin_deg,
+                    )
+                    current_yaw = reveal_yaw
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "skill": "search",
+                        "target": target,
+                        "scanned": True,
+                        "error": f"目标侧微调后的朝向无法确认，停止搜索：{exc}",
+                        "yaw_deg": None,
+                        "yaw_state": "unknown",
+                        "circuit_breaker": True,
+                        "steps": steps_log,
+                    }
             if not found_hit and abs(current_yaw) >= 0.5 and not dry:
                 try:
                     _yaw_to(0.0)
@@ -1830,6 +2487,20 @@ class LabQaAgent:
         finally:
             if not dry:
                 stop_lekiwi_host()
+
+        if result_return_error:
+            return {
+                "ok": False,
+                "skill": "search",
+                "target": target,
+                "scanned": True,
+                "error": f"搜索未找到目标，且无法确认已回到起始朝向：{result_return_error}",
+                "yaw_deg": None,
+                "yaw_state": "unknown",
+                "circuit_breaker": True,
+                "steps": steps_log,
+                "lift_height_moved": lift_height_moved,
+            }
 
         result: dict[str, Any] = {
             "ok": True,
@@ -1850,7 +2521,7 @@ class LabQaAgent:
         if found_hit:
             result["note"] = (
                 f"在相对起点 {current_yaw:+.0f}° 朝向用升降台看到 {target!r}，"
-                "已朝目标在画面中的一侧再转 15°。搜索结束，不在这里把整机转到画面正中。"
+                "已在搜索角度范围内按目标所在一侧微调。搜索结束，不在这里把整机转到画面正中。"
             )
             result["side"] = found_hit.get("side")
             result["pixel_center"] = found_hit.get("pixel_center")
@@ -1859,15 +2530,23 @@ class LabQaAgent:
             result["yaw_deg"] = 0.0 if result_returned else current_yaw
             if result_return_error:
                 result["return_error"] = result_return_error
-            result["ask_behind"] = True
-            result["note"] = (
-                "左右都没看到，已经转回原来的朝向。"
-                + (
-                    "身后也找过了。请告诉我它大概在哪一侧。"
-                    if behind
-                    else "是不是在我身后？"
+            if ambiguous_seen:
+                result["ambiguous"] = True
+                result["ask_behind"] = False
+                result["note"] = (
+                    "搜索时检测到多个相互分离、分数接近的候选，未选取任何一个目标。"
+                    "请用户指出要找的那一个，或补充位置/外观线索。"
                 )
-            )
+            else:
+                result["ask_behind"] = True
+                result["note"] = (
+                    "左右都没看到，已经转回原来的朝向。"
+                    + (
+                        "身后也找过了。请告诉我它大概在哪一侧。"
+                        if behind
+                        else "是不是在我身后？"
+                    )
+                )
         return result
 
     def _lift_sees_instrument(self) -> bool:
@@ -1932,17 +2611,23 @@ class LabQaAgent:
                     "skill": "adjust_view",
                     "error": "auto 需要 target，才能看升降画面决定升/降",
                 }
+            fresh = self.look("lift")
+            if not fresh.get("ok"):
+                return {
+                    "ok": False,
+                    "skill": "adjust_view",
+                    "error": f"升降相机取新帧失败：{fresh.get('error')}",
+                }
             detect_report = self.detect([query], "lift")
-            hits = [
-                item
-                for item in (detect_report.get("results") or [])
-                if isinstance(item, dict) and item.get("found")
-            ]
+            hits = _visual_motion_hits(detect_report, self.width, self.height)
             if not hits:
                 return {
                     "ok": False,
                     "skill": "adjust_view",
-                    "error": f"升降画面未找到 {query!r}，无法 auto 升降",
+                    "error": (
+                        f"升降画面未以置信度≥{VISUAL_MOTION_MIN_CONF:.2f}"
+                        f"且有效边界框检出 {query!r}，无法 auto 升降"
+                    ),
                     "detect": detect_report,
                 }
             bbox = hits[0].get("bbox_px")
@@ -1987,8 +2672,8 @@ class LabQaAgent:
             return None
         return self.adjust_view("auto", target=target)
 
-    def _search_reveal(self, target, hit, current_yaw, yaw_to):
-        """刚看到后，朝目标在画面里的那一侧再转 15°。搜索到此结束，不在这里居中。"""
+    def _search_reveal(self, target, hit, current_yaw, yaw_to, *, origin_yaw=0.0):
+        """刚看到后朝目标一侧微调最多 15°，并保持在总搜索角度范围内。"""
         saved = float(current_yaw)
         cx = None
         center = hit.get("pixel_center") if isinstance(hit, dict) else None
@@ -2006,27 +2691,46 @@ class LabQaAgent:
                 file=sys.stderr,
             )
             return hit, saved
-        extra = 15.0 if cx < width * 0.5 else -15.0
+        requested_extra = 15.0 if cx < width * 0.5 else -15.0
+        limit = float(SEARCH_MAX_YAW_DEG)
+        lower, upper = float(origin_yaw) - limit, float(origin_yaw) + limit
+        reveal_yaw = min(upper, max(lower, saved + requested_extra))
+        extra = reveal_yaw - saved
+        if abs(extra) < 0.5:
+            print(
+                f"刚看到 {target!r}，目标在画面偏侧，但已到搜索转角上限；不再额外转向",
+                file=sys.stderr,
+            )
+            return hit, saved
         side = "左" if extra > 0 else "右"
         print(
-            f"刚看到 {target!r}，目标在画面{side}侧，再转 {extra:+.0f}° 后结束搜索",
+            f"刚看到 {target!r}，目标在画面{side}侧，在搜索范围内微调 {extra:+.0f}° 后结束搜索",
             file=sys.stderr,
         )
-        yaw_to(saved + extra)
+        yaw_to(reveal_yaw)
+        fresh = self.look("lift")
+        if not fresh.get("ok"):
+            try:
+                yaw_to(saved)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"微调后相机取帧失败，且无法转回已知朝向：{exc}"
+                ) from exc
+            return hit, saved
         detected = self.detect([target], "lift")
-        new_hit = None
-        for item in detected.get("results") or []:
-            if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF:
-                new_hit = item
-                break
+        confirmed = _visual_motion_hits(detected, self.width, self.height)
+        new_hit = confirmed[0] if confirmed else None
         if new_hit:
             print(
                 f"  再转后确认 uv={new_hit.get('pixel_center')} box={new_hit.get('bbox_px')}",
                 file=sys.stderr,
             )
-            return new_hit, saved + extra
+            return new_hit, reveal_yaw
         print("  再转之后没看到，退回刚看到的角度", file=sys.stderr)
-        yaw_to(saved)
+        try:
+            yaw_to(saved)
+        except Exception as exc:
+            raise RuntimeError(f"微调后未重识别到目标，且无法恢复原朝向：{exc}") from exc
         return hit, saved
 
     def _center_lift_yaw(
@@ -2043,12 +2747,18 @@ class LabQaAgent:
         last_det: dict[str, Any] = {}
         try:
             for i in range(1, 7):
+                fresh = self.look("lift")
+                if not fresh.get("ok"):
+                    return {
+                        "ok": False,
+                        "centered": False,
+                        "error": f"居中后无法获取升降相机新帧：{fresh.get('error')}",
+                        "steps": steps,
+                        "yaw_deg": yaw_sum,
+                    }
                 detected = self.detect([target], "lift")
-                hit = None
-                for item in detected.get("results") or []:
-                    if item.get("found") and float(item.get("confidence") or 0) >= SEARCH_MIN_CONF:
-                        hit = item
-                        break
+                hits = _visual_motion_hits(detected, self.width, self.height)
+                hit = hits[0] if hits else None
                 last_det = hit or {}
                 if not hit:
                     return {
@@ -2058,7 +2768,8 @@ class LabQaAgent:
                         "steps": steps,
                         "yaw_deg": yaw_sum,
                     }
-                yaw = suggest_yaw_from_bbox(hit.get("bbox_px"), image_w=self.width)
+                yaw_plan = plan_yaw_from_bbox(hit.get("bbox_px"), image_w=self.width)
+                yaw = None if yaw_plan is None else float(yaw_plan["delta_deg"])
                 cx = (hit.get("pixel_center") or [None, None])[0]
                 print(
                     f"  画面居中 {i}: uv={hit.get('pixel_center')} "
@@ -2075,15 +2786,25 @@ class LabQaAgent:
                         "yaw_deg": yaw_sum,
                     }
                 if dry:
-                    steps.append({"delta_deg": yaw, "dry_run": True})
+                    steps.append({"plan": yaw_plan, "dry_run": True})
                     yaw_sum += float(yaw)
                     break
                 if not lekiwi_already_up and not started:
+                    BASE_CONTROLLER.validate_turn_mapping()
                     ensure_lekiwi_host()
                     started = True
-                move = chassis_yaw(float(yaw), manage_lekiwi=False)
+                move = BASE_CONTROLLER.turn(
+                    str(yaw_plan["decision"]), abs(float(yaw)), manage_host=False
+                )
                 yaw_sum += float(move.get("delta_deg") or yaw)
-                steps.append({"delta_deg": yaw, "move": move, "from_cx": cx})
+                steps.append({
+                    "plan": yaw_plan,
+                    "delta_deg": yaw,
+                    "move": move,
+                    "from_cx": cx,
+                    "confidence": hit.get("confidence"),
+                    "frame_age_s": detected.get("frame_age_s"),
+                })
             return {
                 "ok": True,
                 "centered": False,
@@ -2116,35 +2837,49 @@ class LabQaAgent:
                 if i == 0:
                     lift_adj = self.adjust_view("auto", target=target)
                     steps.append({"lift": lift_adj})
-                    detect_report = lift_adj.get("detect") or self.detect([target], "lift")
-                else:
-                    detect_report = self.detect([target], "lift")
-                hits = [
-                    item
-                    for item in (detect_report.get("results") or [])
-                    if isinstance(item, dict) and item.get("found")
-                ]
+                fresh = self.look("lift")
+                if not fresh.get("ok"):
+                    return {
+                        "ok": False,
+                        "skill": "center_view",
+                        "error": f"无法取得升降相机新帧：{fresh.get('error')}",
+                        "steps": steps,
+                    }
+                detect_report = self.detect([target], "lift")
+                hits = _visual_motion_hits(detect_report, self.width, self.height)
                 if not hits:
                     return {
                         "ok": False,
                         "skill": "center_view",
-                        "error": f"升降画面未找到 {target!r}",
+                        "error": (
+                            f"升降画面未以置信度≥{VISUAL_MOTION_MIN_CONF:.2f}"
+                            f"且有效边界框检出 {target!r}；停止视觉居中"
+                        ),
                         "steps": steps,
                         "detect": detect_report,
                     }
                 bbox = hits[0].get("bbox_px")
-                yaw = suggest_yaw_from_bbox(bbox, image_w=self.width)
+                yaw_plan = plan_yaw_from_bbox(bbox, image_w=self.width)
+                yaw = None if yaw_plan is None else float(yaw_plan["delta_deg"])
                 if yaw is None:
                     break
                 move: dict[str, Any]
                 if dry:
-                    move = {"ok": True, "dry_run": True, "delta_deg": float(yaw)}
+                    move = {
+                        "ok": True,
+                        "dry_run": True,
+                        "decision": yaw_plan.get("decision") if yaw_plan else None,
+                        "delta_deg": float(yaw),
+                    }
                 else:
                     try:
                         if not lekiwi_started:
+                            BASE_CONTROLLER.validate_turn_mapping()
                             ensure_lekiwi_host()
                             lekiwi_started = True
-                        move = chassis_yaw(float(yaw), manage_lekiwi=False)
+                        move = BASE_CONTROLLER.turn(
+                            str(yaw_plan["decision"]), abs(float(yaw)), manage_host=False
+                        )
                     except Exception as exc:
                         return {
                             "ok": False,
@@ -2152,14 +2887,37 @@ class LabQaAgent:
                             "error": f"底盘偏航失败：{exc}",
                             "steps": steps,
                         }
-                steps.append({"yaw": move})
+                steps.append({
+                    "plan": yaw_plan,
+                    "yaw": move,
+                    "from_bbox_px": bbox,
+                    "confidence": hits[0].get("confidence"),
+                    "frame_age_s": detect_report.get("frame_age_s"),
+                })
+                if dry:
+                    break
+            fresh = self.look("lift")
+            if not fresh.get("ok"):
+                return {
+                    "ok": False,
+                    "skill": "center_view",
+                    "error": f"最终确认前无法取得升降相机新帧：{fresh.get('error')}",
+                    "steps": steps,
+                }
             detect_report = self.detect([target], "lift")
-            hits = [
-                item
-                for item in (detect_report.get("results") or [])
-                if isinstance(item, dict) and item.get("found")
-            ]
-            bbox = hits[0].get("bbox_px") if hits else None
+            hits = _visual_motion_hits(detect_report, self.width, self.height)
+            if not hits:
+                return {
+                    "ok": False,
+                    "skill": "center_view",
+                    "error": (
+                        f"最终确认时未以置信度≥{VISUAL_MOTION_MIN_CONF:.2f}"
+                        f"检出 {target!r}；停止并保留当前朝向"
+                    ),
+                    "steps": steps,
+                    "detect": detect_report,
+                }
+            bbox = hits[0].get("bbox_px")
             centered = suggest_yaw_from_bbox(bbox, image_w=self.width) is None and (
                 suggest_direction_from_bbox(bbox, image_h=self.height) is None
             )
@@ -2175,9 +2933,12 @@ class LabQaAgent:
                 else:
                     try:
                         if not lekiwi_started:
+                            BASE_CONTROLLER.validate_turn_mapping()
                             ensure_lekiwi_host()
                             lekiwi_started = True
-                        bias_move = chassis_yaw(float(CHASSIS_YAW_BIAS_DEG), manage_lekiwi=False)
+                        bias_move = BASE_CONTROLLER.turn_signed(
+                            float(CHASSIS_YAW_BIAS_DEG), manage_host=False
+                        )
                         self._yaw_bias_applied = True
                         steps.append({"yaw_bias": bias_move})
                         print(
@@ -2190,6 +2951,19 @@ class LabQaAgent:
                             "ok": False,
                             "error": str(exc),
                             "delta_deg": CHASSIS_YAW_BIAS_DEG,
+                        }
+                        return {
+                            "ok": False,
+                            "skill": "center_view",
+                            "target": target,
+                            "centered": False,
+                            "yaw_state": "unknown",
+                            "circuit_breaker": True,
+                            "error": f"画面居中后的偏航补偿失败，停止后续动作：{exc}",
+                            "steps": steps,
+                            "detect": detect_report,
+                            "lekiwi_used": lekiwi_started,
+                            "yaw_bias_move": bias_move,
                         }
             return {
                 "ok": True,
@@ -2209,14 +2983,27 @@ class LabQaAgent:
             if lekiwi_started:
                 stop_lekiwi_host()
 
-    def range_target(self, target: str) -> dict[str, Any]:
+    def range_target(
+        self,
+        target: str,
+        *,
+        before_stereo_capture=None,
+    ) -> dict[str, Any]:
         """双目重新锁定并测距，写入缓存。不移动底盘。act 前由调度调用。"""
+        self.last_range_target = ""
+        self.last_range_captured_at = None
+        self.last_range_user_turn = None
+        target = str(target or "").strip()
         if not target:
             return {"ok": False, "skill": "range", "error": "range 缺少 target"}
         self._release_arm_bus_for_motion()
         from approach_touch import relock_stereo
 
-        measured = relock_stereo(target)
+        measured = (
+            relock_stereo(target, before_capture=before_stereo_capture)
+            if callable(before_stereo_capture)
+            else relock_stereo(target)
+        )
         ok = bool(measured.get("ok"))
         out: dict[str, Any] = {
             "ok": ok,
@@ -2228,8 +3015,13 @@ class LabQaAgent:
             "wrist_missing": bool(measured.get("wrist_missing")),
             "ray_residual_m": measured.get("ray_residual_m"),
             "error": None if ok else measured.get("error"),
+            "navigation_measurement": measured.get("navigation_measurement"),
+            "base_pose_map_snapshot": measured.get("base_pose_map_snapshot"),
         }
         if ok:
+            self.last_range_target = target
+            self.last_range_captured_at = time.monotonic()
+            self.last_range_user_turn = self.user_turn_serial
             out["note"] = (
                 f"升降距离 {float(measured['lift_distance_m'])*1000:.0f}mm，"
                 f"爪尖前方 {float(measured['claw_ahead_m'])*1000:.0f}mm。"
@@ -2301,10 +3093,26 @@ class LabQaAgent:
         if name == "knowledge":
             return self.ask_knowledge(str(skill.get("question") or skill.get("target") or "").strip())
         if name == "act":
-            from lab.verbs import force_power_rocker_landmark
+            from lab.verbs import force_power_rocker_landmark, normalize_verb
 
+            retry_requested = user_explicitly_requests_retry(self.user_text)
+            if self.action_review_pending and (
+                not retry_requested or self.retry_authorization_used
+            ):
+                return {
+                    "ok": False,
+                    "skill": "act",
+                    "blocked": True,
+                    "error": (
+                        "上一次实际操作尚未由视觉确认；等待用户明确要求重试，避免误重复动作。"
+                        if not self.retry_authorization_used
+                        else "本轮明确的重试授权已用过一次，结果仍未确认；请先看现场并在新一轮中决定是否再试。"
+                    ),
+                    "hint": "next=look_then_done",
+                }
             verb = str(skill.get("verb") or skill.get("action") or "").strip()
             target = str(skill.get("target", "")).strip()
+            requested_target = target
             # 硬性：腕未观察到位禁止 act（否则会瞎认蓝旋钮/无双目缓存）
             if not self.observe_ready and user_wants_act(self.user_text):
                 return {
@@ -2332,24 +3140,188 @@ class LabQaAgent:
             dry = not self.execute_point
             if os.environ.get("LAB_QA_AUTO_POINT", "").strip() == "1" and self.execute_point:
                 dry = False
-            pre = self._auto_lift_before_act(target)
-            touch_stage = "approach" if self.observe_ready else "both"
-            result = run_verb(
-                verb,
-                target=target,
-                dry_run=dry,
-                bbox_px=list(bbox) if bbox else None,
-                nudge_m=float(skill["nudge_m"]) if skill.get("nudge_m") is not None else None,
-                twist_deg=float(skill["deg"]) if skill.get("deg") is not None else (
-                    float(skill["twist_deg"]) if skill.get("twist_deg") is not None else None
-                ),
-                lateral_deg=float(skill["lateral_deg"]) if skill.get("lateral_deg") is not None else None,
-                touch_stage=touch_stage,
-                intent=str(intent) if intent is not None else None,
-                user_text=self.user_text,
+            act_signature = (
+                re.sub(r"\s+", "", target).casefold(),
+                str(normalize_verb(verb) or verb).casefold(),
+                str(intent or "").strip().casefold(),
             )
+            if not dry and act_signature in self.verified_act_signatures:
+                return {
+                    "ok": False,
+                    "skill": "act",
+                    "blocked": True,
+                    "target": target,
+                    "error": (
+                        "本轮已经通过视觉确认同一目标的同一动作；"
+                        "为避免重复操作，请在新一轮用户指令中明确提出新的操作。"
+                    ),
+                }
+            if not dry:
+                try:
+                    max_range_age_s = float(os.environ.get("ACT_RANGE_MAX_AGE_S", "180"))
+                except (TypeError, ValueError, OverflowError):
+                    max_range_age_s = math.nan
+                range_age_s = (
+                    time.monotonic() - self.last_range_captured_at
+                    if self.last_range_captured_at is not None
+                    else math.inf
+                )
+                if (
+                    self.last_range_user_turn != self.user_turn_serial
+                    or self.last_range_target != requested_target
+                    or not math.isfinite(max_range_age_s)
+                    or max_range_age_s <= 0
+                    or not math.isfinite(range_age_s)
+                    or range_age_s < 0
+                    or range_age_s > max_range_age_s
+                ):
+                    return {
+                        "ok": False,
+                        "skill": "act",
+                        "blocked": True,
+                        "target": target,
+                        "error": "真实动作需要本轮对同一目标成功测距且测距未过期；当前未满足，未移动机械臂或底盘。",
+                        "required_next": "range",
+                        "range_target": self.last_range_target or None,
+                        "range_age_s": range_age_s if math.isfinite(range_age_s) else None,
+                    }
+            review_camera = "wrist" if self.observe_ready else "lift"
+            review_capture: dict[str, Any] = {}
+            if not dry:
+                if retry_requested and self.action_review_pending:
+                    if not self._clear_action_review_pending():
+                        return {
+                            "ok": False,
+                            "skill": "act",
+                            "blocked": True,
+                            "error": "无法安全解除上一次操作的待复核标记；未执行新动作。",
+                        }
+                    self.retry_authorization_used = True
+                if not self._create_action_review_pending(target=target, verb=verb):
+                    return {
+                        "ok": False,
+                        "skill": "act",
+                        "blocked": True,
+                        "error": "检测到已有待复核/执行中的动作标记；未执行新动作。",
+                    }
+            try:
+                pre = self._auto_lift_before_act(target)
+            except Exception as exc:
+                if not dry:
+                    self._set_action_review_phase("pending_review")
+                return {
+                    "ok": False,
+                    "skill": "act",
+                    "operation_may_have_started": not dry,
+                    "error": f"动作前升降复核异常：{exc}",
+                    "action_review": {
+                        "status": "unavailable",
+                        "reason": "动作流程尚未完成；保留待复核标记",
+                    } if not dry else None,
+                }
+            def capture_before_effect() -> dict[str, Any]:
+                capture = self.look(review_camera)
+                if not capture.get("ok"):
+                    return {
+                        "ok": False,
+                        "camera": review_camera,
+                        "error": f"按压/拨动前无法取得新帧：{capture.get('error')}",
+                    }
+                jpeg = self.frames.get(review_camera, b"")
+                age_s = time.monotonic() - self.frame_captured_at.get(review_camera, 0.0)
+                if capture.get("too_dark") or capture.get("too_bright"):
+                    return {
+                        "ok": False,
+                        "camera": review_camera,
+                        "frame_age_s": age_s,
+                        "error": "按压/拨动前画面太暗或过亮，已停止目标状态改变动作",
+                    }
+                if not jpeg:
+                    return {"ok": False, "camera": review_camera, "error": "按压/拨动前新帧为空"}
+                if not math.isfinite(age_s) or age_s < 0.0:
+                    return {
+                        "ok": False,
+                        "camera": review_camera,
+                        "frame_age_s": age_s if math.isfinite(age_s) else None,
+                        "error": "按压/拨动前帧时间戳异常，已停止目标状态改变动作",
+                    }
+                review_capture.update({"jpeg": jpeg, "frame_age_s": age_s, "camera": review_camera})
+                return {
+                    "ok": True,
+                    "camera": review_camera,
+                    "frame_age_s": age_s,
+                    "brightness": capture.get("mean"),
+                }
+
+            verb_kind = normalize_verb(verb)
+            needs_effect_review = verb_kind in {"press", "push", "flip", "twist"}
+            touch_stage = "approach" if self.observe_ready else "both"
+            try:
+                result = run_verb(
+                    verb,
+                    target=target,
+                    dry_run=dry,
+                    bbox_px=list(bbox) if bbox else None,
+                    nudge_m=float(skill["nudge_m"]) if skill.get("nudge_m") is not None else None,
+                    twist_deg=float(skill["deg"]) if skill.get("deg") is not None else (
+                        float(skill["twist_deg"]) if skill.get("twist_deg") is not None else None
+                    ),
+                    lateral_deg=float(skill["lateral_deg"]) if skill.get("lateral_deg") is not None else None,
+                    touch_stage=touch_stage,
+                    intent=str(intent) if intent is not None else None,
+                    user_text=self.user_text,
+                    pre_effect_observer=(
+                        capture_before_effect if needs_effect_review and not dry else None
+                    ),
+                )
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "skill": "act",
+                    "error": f"机械臂动作流程异常退出：{exc}",
+                    "operation_may_have_started": not dry,
+                }
+            if not dry and self.action_review_pending:
+                # Any incomplete/failed real command may have partially moved the arm.
+                result = dict(result)
+                result["operation_may_have_started"] = True
+                if not result.get("ok"):
+                    self._set_action_review_phase("pending_review")
+                    result["action_review"] = {
+                        "status": "unavailable",
+                        "reason": "动作流程未正常完成，结果可能部分执行；需人工复核后再决定是否重试",
+                    }
             if result.get("ok") and not dry:
                 self.observe_ready = True
+                result = dict(result)
+                result["operation_executed"] = True
+                if needs_effect_review:
+                    result["action_review"] = self._review_executed_action(
+                        review_camera,
+                        review_capture.get("jpeg", b""),
+                        float(review_capture.get("frame_age_s", math.inf)),
+                        target,
+                        verb,
+                        str(intent) if intent is not None else None,
+                    )
+                    if result["action_review"].get("status") == "verified":
+                        self.verified_act_signatures.add(act_signature)
+                else:
+                    result["action_review"] = {
+                        "status": "not_applicable",
+                        "reason": "仅执行到位/靠近流程，没有目标状态改变动作",
+                    }
+                if result["action_review"].get("status") in {"verified", "not_applicable"}:
+                    self._set_action_review_phase("pending_review")
+                    if not self._clear_action_review_pending():
+                        result["action_review"] = {
+                            **result["action_review"],
+                            "status": "unavailable",
+                            "reason": "画面已复核，但无法清除持久化待复核标记",
+                        }
+                else:
+                    self._set_action_review_phase("pending_review")
+                    self.action_review_pending = True
             if pre is not None:
                 result = dict(result)
                 result["pre_adjust_view"] = pre
@@ -2418,14 +3390,28 @@ def _strip_prior_live_images(messages: list[dict[str, Any]]) -> None:
         msg["content"] = "\n".join(t for t in texts if t).strip() or "[上一轮画面已撤下，仅保留文字]"
 
 
-def _image_content_parts(frames: dict[str, bytes]) -> list[dict[str, Any]]:
+def _image_content_parts(
+    frames: dict[str, bytes], live_meta: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """把 lift/wrist 帧编成多模态 content parts（顺序：升降 → 腕）。"""
     parts: list[dict[str, Any]] = []
+    view_by_camera = {
+        str(view.get("camera")): view
+        for view in (live_meta or {}).get("views", [])
+        if isinstance(view, dict) and view.get("camera")
+    }
     for camera in ("lift", "wrist"):
         jpeg = frames.get(camera)
         if not jpeg:
             continue
-        parts.append({"type": "text", "text": f"[{camera} 实时画面]"})
+        view = view_by_camera.get(camera) or {}
+        if view.get("stale") or str(view.get("source", "")).endswith("_stale"):
+            label = f"[{camera} 上次保存的旧图，仅供参考，非实时画面]"
+        elif view.get("ok"):
+            label = f"[{camera} 本轮实时画面]"
+        else:
+            label = f"[{camera} 缓存画面，实时状态未确认]"
+        parts.append({"type": "text", "text": label})
         parts.append(
             {
                 "type": "image_url",
@@ -2440,14 +3426,14 @@ def _image_content_parts(frames: dict[str, bytes]) -> list[dict[str, Any]]:
 
 def _scheduler_user_message(text: str, live_meta: dict[str, Any], frames: dict[str, bytes]) -> dict[str, Any]:
     header = (
-        "[实时画面] 本轮决策前已自动抓取升降台与腕部最新帧（非 skill 回传，不必 look/show）。\n"
+        "[相机画面] 本轮已尝试抓取升降台与腕部画面；请以 meta 中每路相机的状态区分实时帧和旧图。\n"
         f"meta={json.dumps(live_meta, ensure_ascii=False)}\n\n"
         f"{text}"
     )
     if not AUTO_LIVE_VIEWS:
         return {"role": "user", "content": header}
     parts: list[dict[str, Any]] = [{"type": "text", "text": header}]
-    parts.extend(_image_content_parts(frames))
+    parts.extend(_image_content_parts(frames, live_meta))
     if len(parts) == 1:
         return {"role": "user", "content": header}
     return {"role": "user", "content": parts}
@@ -2535,18 +3521,15 @@ def handle_utterance(
         t_live = time.perf_counter()
         if AUTO_LIVE_VIEWS:
             live_meta = agent.refresh_live_views()
-            # 观察续跑：腕图优先用观察段存盘，避免 live 抓到别的画面丢上下文
-            if seed_observe_parent and turn == 1:
-                wrist_jpeg = _read_bytes(WRIST_AFTER)
-                if wrist_jpeg:
-                    agent.frames["wrist"] = wrist_jpeg
             views = live_meta.get("views") or []
             brief = []
             for view in views:
                 if not isinstance(view, dict):
                     continue
                 cam = view.get("camera")
-                if view.get("too_dark"):
+                if view.get("stale"):
+                    state = "旧图仅供参考"
+                elif view.get("too_dark"):
                     state = "太暗"
                 elif view.get("too_bright"):
                     state = "太亮"
@@ -2607,7 +3590,10 @@ def handle_utterance(
             isinstance(item, dict) and item.get("name") in {"detect", "knowledge"}
             for item in skills
         )
-        if say and not pending_see:
+        planned_act = any(
+            isinstance(item, dict) and item.get("name") == "act" for item in skills
+        )
+        if say and not pending_see and not planned_act:
             print(f"回答：{say}", flush=True)
             spoken.append(say)
             _emit("say", text=say, turn=turn)
@@ -2627,8 +3613,19 @@ def handle_utterance(
         observations = []
         finished = False
         handoff = ""
+        action_may_have_started_this_turn = False
         for raw in skills:
             if not isinstance(raw, dict):
+                continue
+            if raw.get("name") == "done" and action_may_have_started_this_turn:
+                result = {
+                    "ok": True,
+                    "skill": "done",
+                    "skipped": True,
+                    "note": "机械臂动作可能已开始或部分执行；先进入下一轮抓取新画面并复核，再决定是否交回用户。",
+                }
+                observations.append({"skill": raw, "result": result})
+                _emit("skill", turn=turn, skill=raw, result=result)
                 continue
             t_skill = time.perf_counter()
             if (
@@ -2654,6 +3651,10 @@ def handle_utterance(
             )
             observations.append({"skill": raw, "result": result})
             _emit("skill", turn=turn, skill=raw, result=result)
+            if raw.get("name") == "act" and (
+                result.get("operation_executed") or result.get("operation_may_have_started")
+            ):
+                action_may_have_started_this_turn = True
             if result.get("skill") == "point" and ready_at is None:
                 ready_at = time.perf_counter()
             if raw.get("name") == "done" or result.get("skill") == "done":
@@ -2671,12 +3672,21 @@ def handle_utterance(
                 if result.get("circuit_breaker") or agent._skill_fail_streak[sig] >= 2:
                     finished = True
                     reason = str(result.get("error") or "这一步没有做成").strip()
-                    handoff = f"{reason} 我先停下来等你回复：要我再试，还是换个做法？"
+                    if result.get("yaw_state") == "unknown":
+                        handoff = (
+                            f"{reason} 我先停止所有运动命令。请现场确认机器人当前朝向；"
+                            "确认后再继续。"
+                        )
+                    else:
+                        handoff = f"{reason} 我先停下来等你回复：要我再试，还是换个做法？"
                     print(
                         f"同一技能已失败，停止自动循环：{sig}",
                         file=sys.stderr,
                     )
                     break
+                # A skill sequence is ordered and downstream actions can depend on this result.
+                # Never continue the same scheduler batch after any failed prerequisite.
+                break
             elif result.get("ok") and raw.get("name") != "done":
                 sig_target = raw.get("target") or raw.get("objects") or ""
                 if isinstance(sig_target, list):

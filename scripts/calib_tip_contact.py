@@ -124,7 +124,7 @@ def _try_stereo(q: np.ndarray, target: str) -> dict | None:
 
     lift_dev = os.environ.get(
         "LIFT_CAMERA_DEVICE",
-        "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+        "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
     )
     try:
         lift_jpeg = capture_jpeg(lift_dev, 640, 480)

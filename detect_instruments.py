@@ -16,8 +16,10 @@ from evaluate_detections import _box, _number
 from import_labelme import _image_size
 
 
-TARGET = "示波器"
-PROMPT = "oscilloscope."
+TARGETS = {
+    "oscilloscope": ("示波器", "oscilloscope."),
+    "table": ("桌子", "table."),
+}
 
 
 @dataclass(frozen=True)
@@ -49,8 +51,13 @@ def load_photos(directory: Path) -> list[Photo]:
     return photos
 
 
-def detection_from_candidates(candidates: Any, width: int, height: int) -> dict[str, Any]:
+def detection_from_candidates(
+    candidates: Any, width: int, height: int, *, target: str = "oscilloscope"
+) -> dict[str, Any]:
     """Expose all proposals; the top box is for the existing single-box scorer only."""
+    if target not in TARGETS:
+        raise ValueError(f"unsupported target: {target}")
+    target_label = TARGETS[target][0]
     if not isinstance(candidates, list):
         raise ValueError("candidates must be a list")
     checked = []
@@ -64,7 +71,7 @@ def detection_from_candidates(candidates: Any, width: int, height: int) -> dict[
     checked.sort(key=lambda item: item["confidence"], reverse=True)
     best = checked[0] if checked else None
     return {
-        "query": TARGET, "label": TARGET, "found": best is not None,
+        "query": target_label, "label": target_label, "found": best is not None,
         "confidence": best["confidence"] if best else 0.0,
         "bbox_px": best["bbox_px"] if best else None,
         "camera": "offline_photo", "candidates": checked,
@@ -77,8 +84,19 @@ def detection_from_candidates(candidates: Any, width: int, height: int) -> dict[
 class GroundingDinoDetector:
     """One model instance reused across photos; weights must already be local."""
 
-    def __init__(self, model_dir: Path, *, device: str = "cpu", threshold: float = 0.3):
+    def __init__(
+        self,
+        model_dir: Path,
+        *,
+        device: str = "cpu",
+        threshold: float = 0.3,
+        target: str = "oscilloscope",
+    ):
         self.threshold = _number(threshold, "threshold", 0, 1)
+        if target not in TARGETS:
+            raise ValueError(f"unsupported target: {target}")
+        self.target = target
+        self.prompt = TARGETS[target][1]
         if device not in {"cpu", "cuda"}:
             raise ValueError("device must be cpu or cuda")
         if not model_dir.is_dir():
@@ -106,7 +124,7 @@ class GroundingDinoDetector:
         with Image.open(BytesIO(photo.data)) as source:
             image = source.convert("RGB")
         try:
-            inputs = self.processor(images=image, text=PROMPT, return_tensors="pt").to(self.device)
+            inputs = self.processor(images=image, text=self.prompt, return_tensors="pt").to(self.device)
         finally:
             image.close()
         with self.torch.inference_mode():
@@ -125,7 +143,7 @@ class GroundingDinoDetector:
             if not isinstance(label, str):
                 raise ValueError("invalid detector label")
             # Empty/partial text matches are not silently renamed as oscilloscopes.
-            if label.strip().lower() != "oscilloscope":
+            if label.strip().lower() != self.target:
                 continue
             if not isinstance(box, list) or len(box) != 4:
                 raise ValueError("invalid detector box")
@@ -136,19 +154,29 @@ class GroundingDinoDetector:
         return candidates
 
 
-def run_photos(photos: list[Photo], detector: Any) -> dict[str, Any]:
+def run_photos(
+    photos: list[Photo], detector: Any, *, target: str = "oscilloscope"
+) -> dict[str, Any]:
     rows, durations = [], []
     for photo in photos:
         started = time.perf_counter()
         try:
             candidates = detector.detect(photo)
         except Exception:
-            detection = {**detection_from_candidates([], photo.width, photo.height), "error": "inference_failed"}
+            detection = {
+                **detection_from_candidates([], photo.width, photo.height, target=target),
+                "error": "inference_failed",
+            }
         else:
             try:
-                detection = detection_from_candidates(candidates, photo.width, photo.height)
+                detection = detection_from_candidates(
+                    candidates, photo.width, photo.height, target=target
+                )
             except (ValueError, TypeError, OverflowError):
-                detection = {**detection_from_candidates([], photo.width, photo.height), "error": "invalid_prediction"}
+                detection = {
+                    **detection_from_candidates([], photo.width, photo.height, target=target),
+                    "error": "invalid_prediction",
+                }
         elapsed = time.perf_counter() - started
         durations.append(elapsed)
         rows.append({
@@ -157,8 +185,8 @@ def run_photos(photos: list[Photo], detector: Any) -> dict[str, Any]:
             "inference_seconds": elapsed, "detection": detection,
         })
     return {
-        "schema_version": 1, "target": TARGET, "backend": "grounding_dino_local",
-        "prompt": PROMPT, "paid_api_calls": 0,
+        "schema_version": 1, "target": TARGETS[target][0], "backend": "grounding_dino_local",
+        "prompt": TARGETS[target][1], "paid_api_calls": 0,
         "complete": all(not row["detection"].get("error") for row in rows),
         "results": rows,
         # First inference includes kernel warm-up; do not hide it in an average.
@@ -193,6 +221,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="示波器离线照片识别；默认只检查输入，不下载模型、不调用 API、不控制机器人")
     parser.add_argument("photos", type=Path)
     parser.add_argument("--model-dir", type=Path)
+    parser.add_argument(
+        "--target", choices=tuple(TARGETS), default="oscilloscope",
+        help="离线评估类别：oscilloscope（示波器）或 table（桌子）",
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--threshold", type=float, default=0.3, help="候选阈值；不是准确率，需用验证集选择")
     parser.add_argument("--run", action="store_true", help="显式运行本地模型；否则只做照片预检")
@@ -211,16 +243,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.run:
             started = time.perf_counter()
             try:
-                detector = GroundingDinoDetector(args.model_dir, device=args.device, threshold=args.threshold)
+                detector = GroundingDinoDetector(
+                    args.model_dir, device=args.device, threshold=args.threshold, target=args.target
+                )
             except Exception:
                 # Do not persist provider/library exception text or arbitrary paths/secrets.
                 parser.exit(2, "模型加载失败：检查可选依赖、完整本地 safetensors 权重及设备；未回退到付费 API。\n")
             loading = time.perf_counter() - started
-            result = run_photos(photos, detector)
+            result = run_photos(photos, detector, target=args.target)
             result.update(model_load_seconds=loading, device=args.device, threshold=args.threshold,
                           model_dir=str(args.model_dir.resolve()))
         else:
-            result = {"schema_version": 1, "status": "input_checked_only", "paid_api_calls": 0,
+            result = {"schema_version": 1, "status": "input_checked_only", "target": TARGETS[args.target][0], "paid_api_calls": 0,
                       "photos": [{"case_id": p.case_id, "image_sha256": p.sha256,
                                   "width": p.width, "height": p.height} for p in photos]}
         with args.output.open("x", encoding="utf-8", newline="\n") as stream:

@@ -1845,6 +1845,24 @@ def _detect(device: str, target: str, width: int, height: int) -> tuple[bytes, d
     return jpeg, detection
 
 
+def _parse_pixel_bbox(value: str, width: int, height: int, option_name: str) -> list[int]:
+    """Parse a caller supplied pixel box and reject coordinates outside the image."""
+    try:
+        parts = [float(part.strip()) for part in value.split(",")]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{option_name} must contain four numeric coordinates") from exc
+    if len(parts) != 4 or not np.isfinite(parts).all():
+        raise ValueError(f"{option_name} must contain four finite coordinates")
+    x0, y0, x1, y1 = [int(round(part)) for part in parts]
+    if not (0 <= x0 < x1 < width and 0 <= y0 < y1 < height):
+        raise ValueError(
+            f"{option_name} must satisfy 0 <= x0 < x1 < {width} and 0 <= y0 < y1 < {height}"
+        )
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        raise ValueError(f"{option_name} is too small")
+    return [x0, y0, x1, y1]
+
+
 def _quick_stereo_lock_from_centers(
     arm: LeftArmInterface,
     *,
@@ -1922,7 +1940,7 @@ def main() -> int:
         "--lift-device",
         default=os.environ.get(
             "LIFT_CAMERA_DEVICE",
-            "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+            "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
         ),
     )
     parser.add_argument(
@@ -2141,10 +2159,9 @@ def main() -> int:
             }
         elif lift_bbox_s:
             try:
-                parts = [int(float(x)) for x in lift_bbox_s.split(",")]
-                if len(parts) != 4:
-                    raise ValueError("需要 4 个数")
-                x0, y0, x1, y1 = parts
+                x0, y0, x1, y1 = _parse_pixel_bbox(
+                    lift_bbox_s, args.width, args.height, "--lift-bbox"
+                )
             except Exception as exc:
                 raise RuntimeError(f"--lift-bbox 无效：{exc}") from exc
             cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
@@ -2676,11 +2693,10 @@ def main() -> int:
                 seed_bbox = None
                 if str(getattr(args, "initial_bbox", "") or "").strip():
                     try:
-                        parts = [int(float(x)) for x in str(args.initial_bbox).split(",")]
-                        if len(parts) != 4:
-                            raise ValueError("需要 4 个数")
-                        seed_bbox = parts
-                    except ValueError as exc:
+                        seed_bbox = _parse_pixel_bbox(
+                            str(args.initial_bbox), args.width, args.height, "--initial-bbox"
+                        )
+                    except (TypeError, ValueError, OverflowError) as exc:
                         raise RuntimeError(f"--initial-bbox 无效：{exc}") from exc
                 if seed_bbox is not None:
                     left_jpeg = capture_jpeg(args.left_device, args.width, args.height)

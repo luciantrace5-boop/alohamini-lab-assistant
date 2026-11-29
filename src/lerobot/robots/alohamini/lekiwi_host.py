@@ -49,26 +49,41 @@ class LeKiwiHost:
         self.zmq_context.term()
  
 
+def _stop_base(robot) -> bool:
+    try:
+        robot.stop_base()
+        return True
+    except Exception:
+        logging.exception("Failed to request base stop")
+        return False
+
+
 def _stop_base_and_lift(robot) -> bool:
     """Attempt both stops; a failed write leaves the watchdog eligible to retry."""
     stopped = True
-    try:
-        robot.lift.stop()
-    except Exception:
-        logging.exception("Failed to request lift stop")
-        stopped = False
-    try:
-        robot.stop_base()
-    except Exception:
-        logging.exception("Failed to request base stop")
-        stopped = False
-    return stopped
+    lift = getattr(robot, "lift", None)
+    if lift is not None and bool(getattr(lift, "enabled", True)):
+        try:
+            stop_lift = getattr(lift, "stop", None)
+            if not callable(stop_lift):
+                raise RuntimeError("Lift is enabled but exposes no stop method")
+            stop_lift()
+        except Exception:
+            logging.exception("Failed to request lift stop")
+            stopped = False
+    return _stop_base(robot) and stopped
 
 
 def _shutdown_robot_and_host(robot, host) -> None:
     """Request both motion stops before releasing robot and host resources."""
     if robot is not None:
-        _stop_base_and_lift(robot)
+        for attempt in range(3):
+            if _stop_base_and_lift(robot):
+                break
+            if attempt < 2:
+                time.sleep(0.1)
+        else:
+            logging.critical("Base/lift stop requests failed during shutdown")
         try:
             robot.disconnect()
         except Exception:
@@ -98,7 +113,11 @@ def main():
     parser.add_argument(
         "--no_follower",
         action="store_true",
-        help="Do not connect follower arms, only operate the base and lift. Use together with --no_leader on the teleoperate side.",
+        help=(
+            "Do not connect follower arms. The base remains active, but the lift axis "
+            "is also disabled because it shares the right bus with the follower arms. "
+            "Use together with --no_leader on the teleoperate side."
+        ),
     )
     args = parser.parse_args()
 
@@ -111,7 +130,10 @@ def main():
         robot_config.robot_model = args.robot_model
         robot_config.no_follower = args.no_follower
         if args.no_follower:
-            logging.info("no_follower mode: follower arms will not connect; only the base and lift are active.")
+            logging.info(
+                "no_follower mode: follower arms and the right-bus lift axis are disabled; "
+                "only the base remains active."
+            )
         robot = LeKiwi(robot_config)
 
         logging.info("Connecting AlohaMini")
@@ -121,8 +143,11 @@ def main():
         host_config = LeKiwiHostConfig()
         host = LeKiwiHost(host_config)
 
-        last_cmd_time = time.time()
+        last_cmd_time = time.monotonic()
+        last_base_cmd_time = last_cmd_time
         watchdog_active = False
+        base_watchdog_active = False
+        last_stop_attempt_time = float("-inf")
         logging.info("Waiting for commands...")
 
         # Business logic
@@ -130,26 +155,42 @@ def main():
         duration = 0
 
         while duration < host.connection_time_s:
-            loop_start_time = time.time()
+            loop_start_time = time.monotonic()
             try:
                 msg = host.zmq_cmd_socket.recv_string(zmq.NOBLOCK)
                 data = dict(json.loads(msg))
                 print(f"[HOST] Received: {data}")   # debug
                 _action_sent = robot.send_action(data)
-                
-                last_cmd_time = time.time()
+                command_time = time.monotonic()
+                last_cmd_time = command_time
                 watchdog_active = False
+                if any(key in data for key in ("x.vel", "y.vel", "theta.vel")):
+                    last_base_cmd_time = command_time
+                    base_watchdog_active = False
             except zmq.Again:
                 pass
             except Exception as e:
                 logging.exception("Message fetching failed: %s", e)
 
-            now = time.time()
-            if (now - last_cmd_time > host.watchdog_timeout_ms / 1000) and not watchdog_active:
+            now = time.monotonic()
+            watchdog_expired = now - last_cmd_time > host.watchdog_timeout_ms / 1000
+            base_watchdog_expired = now - last_base_cmd_time > host.watchdog_timeout_ms / 1000
+            retry_due = now - last_stop_attempt_time >= 0.25
+            if watchdog_expired and not watchdog_active and retry_due:
                 logging.warning(
-                    f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. Requesting base and lift stop."
+                    f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. "
+                    "Requesting base and lift stop."
                 )
+                last_stop_attempt_time = now
                 watchdog_active = _stop_base_and_lift(robot)
+                base_watchdog_active = watchdog_active
+            elif base_watchdog_expired and not base_watchdog_active and retry_due:
+                logging.warning(
+                    f"Base command not received for more than {host.watchdog_timeout_ms} milliseconds. "
+                    "Requesting base stop."
+                )
+                last_stop_attempt_time = now
+                base_watchdog_active = _stop_base(robot)
 
             # Watchdog cancellation runs first so an expired command cannot restart.
             try:
@@ -176,7 +217,7 @@ def main():
                 logging.info("Dropping observation, no client connected")
 
             # Ensure a short sleep to avoid overloading the CPU.
-            elapsed = time.time() - loop_start_time
+            elapsed = time.monotonic() - loop_start_time
 
             time.sleep(max(1 / host.max_loop_freq_hz - elapsed, 0))
             duration = time.perf_counter() - start

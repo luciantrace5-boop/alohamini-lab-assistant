@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -95,13 +96,41 @@ def chassis_yaw(
     manage_lekiwi: bool | None = None,
 ) -> dict[str, Any]:
     """按开环时长转过约 delta_deg，期间持续喂狗防止 host watchdog 停底盘。"""
+    delta_deg = float(delta_deg)
+    if not math.isfinite(delta_deg):
+        raise ValueError("delta_deg 必须是有限数值")
+    mapping_confirmed = os.environ.get("CHASSIS_YAW_MAPPING_CONFIRMED", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not mapping_confirmed:
+        raise RuntimeError(
+            "底盘偏航方向映射尚未确认；视觉层只生成了语义转向建议，暂不发送底盘偏航命令。"
+            "核实 theta.vel 正负方向后，才可设置 CHASSIS_YAW_MAPPING_CONFIRMED=1。"
+        )
+    try:
+        left_sign = int(os.environ.get("CHASSIS_YAW_LEFT_SIGN", ""))
+    except ValueError as exc:
+        raise RuntimeError(
+            "偏航映射确认后，必须将 CHASSIS_YAW_LEFT_SIGN 显式设为 1 或 -1。"
+        ) from exc
+    if left_sign not in {-1, 1}:
+        raise RuntimeError("CHASSIS_YAW_LEFT_SIGN 必须为 1 或 -1。")
     if abs(delta_deg) < 0.5:
         return {"ok": True, "delta_deg": 0.0, "skipped": True}
-    vel = float(theta_vel_degps or os.environ.get("SEARCH_THETA_VEL", "18"))
-    if vel <= 0:
-        raise ValueError("theta_vel_degps 必须为正")
+    vel = float(
+        theta_vel_degps
+        if theta_vel_degps is not None
+        else os.environ.get("SEARCH_THETA_VEL", "18")
+    )
+    if not math.isfinite(vel) or vel <= 0:
+        raise ValueError("theta_vel_degps 必须为正的有限数值")
     # 安全夹紧：单次命令不得超过测试上限（默认 30°）
     max_step = float(os.environ.get("SEARCH_MAX_STEP_DEG", "30"))
+    if not math.isfinite(max_step) or max_step <= 0:
+        raise ValueError("SEARCH_MAX_STEP_DEG 必须为正的有限数值")
     if abs(delta_deg) > max_step + 1e-6:
         raise RuntimeError(f"单次转向 {delta_deg:.1f}° 超过上限 {max_step:.1f}°，拒绝发送")
 
@@ -113,7 +142,8 @@ def chassis_yaw(
     try:
         _assert_lekiwi_listening(zmq_addr)
 
-        sign = 1.0 if delta_deg > 0 else -1.0
+        # Public signed degrees are semantic: positive means turn_left.
+        sign = (1.0 if delta_deg > 0 else -1.0) * left_sign
         duration = abs(delta_deg) / vel
         ctx = zmq.Context()
         sock = ctx.socket(zmq.PUSH)
@@ -124,18 +154,19 @@ def chassis_yaw(
         stop_json = json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
         t0 = time.perf_counter()
         stop_sent = 0
+        stop_error: str | None = None
         try:
             while time.perf_counter() - t0 < duration:
                 sock.send_string(json.dumps(payload_move))
                 time.sleep(0.05)
         finally:
-            try:
-                for _ in range(30):
+            for _ in range(30):
+                try:
                     sock.send_string(stop_json)
                     stop_sent += 1
-                    time.sleep(0.05)
-            except Exception as exc:
-                print(f"chassis_yaw 停轮发送异常：{exc}", flush=True)
+                except Exception as exc:
+                    stop_error = stop_error or str(exc)
+                time.sleep(0.05)
             try:
                 sock.close(0)
             except Exception:
@@ -146,12 +177,14 @@ def chassis_yaw(
                 pass
             time.sleep(max(0.0, settle_s))
         return {
-            "ok": True,
+            "ok": stop_error is None and stop_sent == 30,
             "delta_deg": float(delta_deg),
+            "driver_delta_deg": float(delta_deg) * left_sign,
             "theta_vel_degps": vel,
             "duration_s": duration,
             "zmq_addr": zmq_addr,
             "stop_sent": stop_sent,
+            "stop_error": stop_error,
             "managed_lekiwi": do_manage,
         }
     finally:

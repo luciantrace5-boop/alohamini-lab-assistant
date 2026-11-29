@@ -321,7 +321,14 @@ def plan_approach_touch(
     return plan
 
 
-def relock_stereo(target_name: str) -> dict[str, Any]:
+def relock_stereo(
+    target_name: str,
+    *,
+    before_capture=None,
+    navigation_min_confidence: float = 0.70,
+    navigation_max_capture_age_s: float = 8.0,
+    navigation_max_pair_skew_s: float = 0.10,
+) -> dict[str, Any]:
     """重新锁定目标：两边整图框心再交会。不沿用旧对应点，也不平移移动前的三维点。"""
     from lift_target_observer import _normalize_detection, _vision_request, aim_uv_from_color
     from target_range import save_latest, triangulate_lift_wrist
@@ -333,7 +340,7 @@ def relock_stereo(target_name: str) -> dict[str, Any]:
     name = (target_name or "").strip() or os.environ.get("ACT_STEREO_TARGET", "").strip() or "目标"
     lift_dev = os.environ.get(
         "LIFT_CAMERA_DEVICE",
-        "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+        "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
     )
     arm = LeftArmInterface(port=LEFT_ARM_PORT)
     arm.connect()
@@ -344,8 +351,36 @@ def relock_stereo(target_name: str) -> dict[str, Any]:
             arm.bus.disconnect(disable_torque=False)
         except Exception:
             pass
+    base_pose_snapshot = before_capture() if callable(before_capture) else None
+    lift_capture_start_ns = time.time_ns()
     lift_jpeg = capture_jpeg(lift_dev, 640, 480)
+    lift_capture_end_ns = time.time_ns()
+    wrist_capture_start_ns = time.time_ns()
     wrist_jpeg = capture_jpeg(CAMERA_DEVICE, CAMERA_WIDTH, CAMERA_HEIGHT)
+    wrist_capture_end_ns = time.time_ns()
+    lift_stamp_ns = (lift_capture_start_ns + lift_capture_end_ns) // 2
+    wrist_stamp_ns = (wrist_capture_start_ns + wrist_capture_end_ns) // 2
+    pair_skew_s = abs(lift_stamp_ns - wrist_stamp_ns) / 1e9
+    measurement_stamp_ns = (lift_stamp_ns + wrist_stamp_ns) // 2
+    measurement_age_s = max(0.0, time.time() - measurement_stamp_ns / 1e9)
+    stamp = {
+        "sec": measurement_stamp_ns // 1_000_000_000,
+        "nanosec": measurement_stamp_ns % 1_000_000_000,
+    }
+    if pair_skew_s > navigation_max_pair_skew_s:
+        return {
+            "ok": False,
+            "error": "双目图像采样时间差 {:.3f}s 超过导航测量门限 {:.3f}s".format(
+                pair_skew_s, navigation_max_pair_skew_s),
+            "wrist_missing": False,
+            "navigation_measurement": {
+                "actionable": False,
+                "reason": "stereo_frame_pair_not_synchronized",
+                "frame_id": "left_id1",
+                "frame_age_s": measurement_age_s,
+                "stamp": stamp,
+            },
+        }
     last_reason = "no_attempt"
     saw_lift = False
     saw_wrist = False
@@ -405,10 +440,48 @@ def relock_stereo(target_name: str) -> dict[str, Any]:
                 "q_deg": [float(x) for x in q],
                 "lift_uv": list(lift_det["pixel_center"]),
                 "wrist_uv": list(wrist_det["pixel_center"]),
+                "lift_confidence": float(lift_det.get("confidence", 0.0)),
+                "wrist_confidence": float(wrist_det.get("confidence", 0.0)),
+                "lift_capture_stamp": {
+                    "sec": lift_stamp_ns // 1_000_000_000,
+                    "nanosec": lift_stamp_ns % 1_000_000_000,
+                },
+                "wrist_capture_stamp": {
+                    "sec": wrist_stamp_ns // 1_000_000_000,
+                    "nanosec": wrist_stamp_ns % 1_000_000_000,
+                },
+                "capture_pair_skew_s": pair_skew_s,
                 "updated_at": time.time(),
             }
         )
         save_latest(report)
+        nav_confidence = min(
+            float(lift_det.get("confidence", 0.0)),
+            float(wrist_det.get("confidence", 0.0)),
+        )
+        nav_measurement = {
+            "actionable": bool(
+                base_pose_snapshot is not None
+                and str(base_pose_snapshot.get("frame_id")) == "map"
+                and nav_confidence >= navigation_min_confidence
+                and measurement_age_s <= navigation_max_capture_age_s
+                and pair_skew_s <= navigation_max_pair_skew_s
+            ),
+            "frame_id": "left_id1",
+            "target_id1_m": list(tri["target_id1_m"]),
+            "range_m": float(np.linalg.norm(np.asarray(tri["target_id1_m"], dtype=float))),
+            "confidence": nav_confidence,
+            "quality": "ok",
+            "method": "stereo_relock_bbox",
+            "frame_age_s": measurement_age_s,
+            "stamp": stamp,
+            "capture_pair_skew_s": pair_skew_s,
+            "base_pose_map_snapshot": base_pose_snapshot,
+        }
+        if nav_measurement["actionable"] is not True:
+            nav_measurement["reason"] = (
+                "missing_or_unusable_base_pose_snapshot_or_detection_quality"
+            )
         print(
             f"   重新锁定成功 升降距离={lift_dist*1000:.0f}mm "
             f"ahead={ahead*1000:.0f}mm residual={float(tri['ray_residual_m'])*1000:.1f}mm",
@@ -426,6 +499,8 @@ def relock_stereo(target_name: str) -> dict[str, Any]:
             "t_lift_m": float(tri.get("t_lift_m") or 0.0),
             "ray_residual_m": float(tri["ray_residual_m"]),
             "target_id1_m": list(tri["target_id1_m"]),
+            "navigation_measurement": nav_measurement,
+            "base_pose_map_snapshot": base_pose_snapshot,
             "wrist_missing": False,
         }
     return {
@@ -509,6 +584,12 @@ def execute_plan(
         manage_lekiwi=True,
     )
     out["chassis_result"] = result
+    if result.get("ok") is not True:
+        out["ok"] = False
+        out["error"] = (
+            "底盘运动后的停轮状态无法确认；停止后续双目重锁和机械臂靠近。"
+        )
+        return out
 
     if os.environ.get("CHASSIS_STEREO_CHECK", "1").strip() not in {"0", "off", "false", "no"}:
         try:
@@ -550,6 +631,23 @@ def execute_plan(
         except Exception as exc:
             stereo_after = {"ok": False, "error": str(exc)}
             out["chassis_stereo_compare_error"] = str(exc)
+        if not stereo_after.get("ok"):
+            out["ok"] = False
+            out["error"] = (
+                "底盘运动后双目重锁失败；停止本轮靠近，需重新观察并测距。"
+            )
+        else:
+            try:
+                post_ahead_m = float(stereo_after.get("claw_ahead_m"))
+            except (TypeError, ValueError, OverflowError):
+                post_ahead_m = float("nan")
+            if not np.isfinite(post_ahead_m):
+                out["ok"] = False
+                out["error"] = (
+                    "底盘运动后的双目结果缺少有效爪尖前方距离；停止本轮靠近。"
+                )
+    else:
+        out["post_motion_verification"] = "disabled"
     out["stereo_before"] = stereo_before
     out["stereo_after"] = stereo_after
 

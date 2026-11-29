@@ -14,12 +14,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -450,7 +452,6 @@ def _step_reach(*, dry_run: bool, extra_m: float, target: str = "") -> dict[str,
     os.environ.setdefault("APPROACH_TOUCH_CONFIRM", "DRIVE_FORWARD")
     rounds: list[dict[str, Any]] = []
     plan: dict[str, Any] = {}
-    carried_target: np.ndarray | None = None
     if not dry_run:
         _level_claw_before_chassis()
         _lift_id2_up(float(os.environ.get("ACT_ID2_LIFT_BEFORE_CHASSIS_DEG", "10")))
@@ -474,11 +475,7 @@ def _step_reach(*, dry_run: bool, extra_m: float, target: str = "") -> dict[str,
             _hold_disconnect(arm)
     for round_i in range(1, 5):
         report = load_latest(max_age_s=max_age) or report
-        if carried_target is not None:
-            target_id1 = carried_target
-            carried_target = None
-        else:
-            target_id1 = np.asarray(report["target_id1_m"], dtype=float).reshape(3)
+        target_id1 = np.asarray(report["target_id1_m"], dtype=float).reshape(3)
         if round_i > 1:
             arm = LeftArmInterface(port=LEFT_ARM_PORT)
             arm.connect()
@@ -547,27 +544,40 @@ def _step_reach(*, dry_run: bool, extra_m: float, target: str = "") -> dict[str,
         chassis_result = done.get("chassis_result") or {}
         if chassis_result.get("skipped") and chassis_result.get("reason") == "delta≈0":
             return {"step": "reach", "ok": True, "plan": plan, "rounds": rounds}
-        if not done.get("ok", True) and chassis_result.get("skipped"):
+        if done.get("ok") is not True:
             return {"step": "reach", "ok": False, "plan": plan, "rounds": rounds, **done}
         after = (done.get("stereo_after") or {}) if isinstance(done, dict) else {}
         if not after.get("ok"):
-            carried_target = np.asarray(target_id1, dtype=float).reshape(3).copy()
-            carried_target[0] -= float(plan["chassis"]["delta_m"])
+            return {
+                "step": "reach",
+                "ok": False,
+                "error": "底盘靠近后双目重锁失败；停止本轮靠近，需重新观察并测距。",
+                "stereo_after": after,
+                "plan": plan,
+                "rounds": rounds,
+            }
+        try:
+            ahead_now = float(after.get("claw_ahead_m"))
+        except (TypeError, ValueError, OverflowError):
+            ahead_now = float("nan")
+        if not np.isfinite(ahead_now):
+            return {
+                "step": "reach",
+                "ok": False,
+                "error": "底盘靠近后的双目结果缺少有效爪尖前方距离；停止本轮靠近。",
+                "stereo_after": after,
+                "plan": plan,
+                "rounds": rounds,
+            }
+        if ahead_now <= ahead_max + 0.005:
             print(
-                "底盘后重新锁定没成功，不再粗居中，按刚走过的距离继续下一次靠近和测距",
-                flush=True,
-            )
-            continue
-        ahead_now = after.get("claw_ahead_m")
-        if ahead_now is not None and float(ahead_now) <= ahead_max + 0.005:
-            print(
-                f"底盘后重新锁定 爪尖前方={float(ahead_now)*1000:.0f}mm "
+                f"底盘后重新锁定 爪尖前方={ahead_now*1000:.0f}mm "
                 f"已在 {ahead_max*1000:.0f}mm 内，直接开始靠近按压",
                 flush=True,
             )
             return {"step": "reach", "ok": True, "plan": plan, "rounds": rounds}
         print(
-            f"底盘后爪尖前方={float(ahead_now or 0.0)*1000:.0f}mm "
+            f"底盘后爪尖前方={ahead_now*1000:.0f}mm "
             f"仍大于 {ahead_max*1000:.0f}mm，不再粗居中，直接再靠近",
             flush=True,
         )
@@ -652,6 +662,7 @@ def _step_touch(
         env.setdefault("ACT_FORCE_TIP_PHASE", "1")
         env.setdefault("ACT_CLAW_CLEARANCE_M", f"{claw_clearance_m:.4f}")
         env["ACT_NO_PRESS"] = "1"  # 按压由后续 seat/nudge 步负责
+        env["ACT_LOCK_ONLY"] = "0"
         base_cmd = [sys.executable, "-u", str(script)]
         if dry_run:
             return {
@@ -662,29 +673,42 @@ def _step_touch(
                 "stage": stage,
                 "via": "run_approach_from_here",
             }
+        approach_out = Path(tempfile.mkdtemp(prefix="alohamini_approach_"))
+        env["APPROACH_FROM_HERE_OUT"] = str(approach_out)
         _pkill_lekiwi()
         print("已在阈值内，直接开始靠近按压", flush=True)
         print("启动 touch（双目靠近）：" + " ".join(base_cmd), flush=True)
         completed = subprocess.run(base_cmd, cwd=str(REPO_ROOT), check=False, env=env)
         ahead_m = None
+        report_success = False
+        report_path = approach_out / "approach_report.json"
         try:
-            report = json.loads(
-                (Path("/tmp/approach_from_here/approach_report.json")).read_text(encoding="utf-8")
-            )
-            if report.get("final_claw_ahead_m") is not None:
-                ahead_m = float(report["final_claw_ahead_m"])
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report_success = report.get("success") is True
+            raw_ahead = report.get("final_claw_ahead_m")
+            if raw_ahead is not None and not isinstance(raw_ahead, bool):
+                parsed_ahead = float(raw_ahead)
+                if math.isfinite(parsed_ahead) and parsed_ahead >= 0.0:
+                    ahead_m = parsed_ahead
         except Exception:
             ahead_m = None
+            report_success = False
+        ok = (
+            completed.returncode == 0
+            and report_success
+            and ahead_m is not None
+            and ahead_m <= 0.015
+        )
         return {
             "step": "touch",
             "returncode": completed.returncode,
-            "ok": completed.returncode == 0 or (
-                ahead_m is not None and ahead_m < 0.015
-            ),
+            "ok": ok,
             "cmd": base_cmd,
             "stage": stage,
             "via": "run_approach_from_here",
             "final_claw_ahead_m": ahead_m,
+            "approach_report": str(report_path),
+            "report_success": report_success,
         }
 
     script = REPO_ROOT / "lift_camera_to_left_view.py"
@@ -1212,6 +1236,7 @@ def run_verb(
     touch_stage: str | None = None,
     intent: str | None = None,
     user_text: str = "",
+    pre_effect_observer: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行一个动词原语管道。默认 dry_run=True。"""
     canon = normalize_verb(verb)
@@ -1269,7 +1294,70 @@ def run_verb(
         "touch_stage": stage,
         "steps": [],
     }
+    effect_steps = {"seat_forward", "nudge_forward", "nudge_lateral", "twist_yaw"}
+    effect_verbs = {"press", "push", "flip", "twist"}
+    if not dry_run and canon in effect_verbs and pre_effect_observer is None:
+        report.update(
+            {
+                "ok": False,
+                "stopped_at": "pre_effect_capture",
+                "error": "真实按压/拨动/旋拧必须先取得操作前视觉基准帧；请通过 LabQaAgent 执行",
+            }
+        )
+        return report
+    before_effect_captured = False
     for name in spec["pipeline"]:
+        if (
+            not dry_run
+            and not before_effect_captured
+            and name in effect_steps
+            and pre_effect_observer is not None
+        ):
+            capture = pre_effect_observer()
+            if not isinstance(capture, dict) or capture.get("ok") is not True:
+                report["ok"] = False
+                report["stopped_at"] = "pre_effect_capture"
+                report["error"] = (
+                    str(capture.get("error") or "操作前复核画面不可用")
+                    if isinstance(capture, dict)
+                    else "操作前复核画面不可用"
+                )
+                report["steps"].append({"step": "pre_effect_capture", **(capture if isinstance(capture, dict) else {})})
+                break
+            jpeg = capture.get("jpeg")
+            try:
+                frame_age_s = float(capture.get("frame_age_s"))
+                max_frame_age_s = float(os.environ.get("ACT_REVIEW_MAX_FRAME_AGE_S", "8"))
+            except (TypeError, ValueError):
+                frame_age_s = math.inf
+                max_frame_age_s = -1.0
+            if (
+                not isinstance(jpeg, (bytes, bytearray))
+                or not jpeg
+                or not capture.get("camera")
+                or not math.isfinite(frame_age_s)
+                or frame_age_s < 0
+                or not math.isfinite(max_frame_age_s)
+                or max_frame_age_s < 0
+                or frame_age_s > max_frame_age_s
+            ):
+                report["ok"] = False
+                report["stopped_at"] = "pre_effect_capture"
+                report["error"] = "操作前观察必须提供摄像头、非空图像和有效的新鲜帧龄；已停止目标状态改变动作"
+                report["steps"].append(
+                    {
+                        "step": "pre_effect_capture",
+                        "ok": False,
+                        "camera": capture.get("camera"),
+                        "frame_age_s": frame_age_s if math.isfinite(frame_age_s) else None,
+                        "image_bytes": len(jpeg) if isinstance(jpeg, (bytes, bytearray)) else 0,
+                    }
+                )
+                break
+            before_effect_captured = True
+            report["pre_effect_capture"] = {
+                key: value for key, value in capture.items() if key != "jpeg"
+            }
         if name == "reach":
             if os.environ.get("ACT_SKIP_REACH", "").strip() == "1":
                 step = {

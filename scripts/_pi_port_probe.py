@@ -45,7 +45,7 @@ def main() -> int:
         "/dev/video0",
         "/dev/video2",
         "/dev/v4l/by-id/usb-KD-231023-J_Integrated_Webcam_HD-video-index0",
-        "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+        "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
     ]
     for dev in cams:
         p = Path(dev)

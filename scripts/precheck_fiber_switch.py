@@ -14,7 +14,7 @@ QUERIES = ["光纤光源", "光纤光源开关", "开关"]
 def main() -> int:
     frames = {
         "lift": capture_jpeg(
-            "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0", 640, 480
+            "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0", 640, 480
         ),
         "wrist": capture_jpeg(
             "/dev/v4l/by-id/usb-KD-231023-J_Integrated_Webcam_HD-video-index0", 640, 480

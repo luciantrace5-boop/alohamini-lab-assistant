@@ -18,6 +18,7 @@
 日期: 2026-07-04
 """
 
+import argparse
 import logging
 import os
 import subprocess
@@ -34,7 +35,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
-CAMERA_DEVICE = "/dev/video0"
+# The legacy camera_intrinsics.npz is consumed as the left/wrist camera by
+# calibrate_lift_dual_camera.py. Current AlohaMini wiring maps that camera to
+# /dev/video2; the chest camera is /dev/video0 and must use a separate output.
+CAMERA_DEVICE = "/dev/video2"
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
@@ -92,12 +96,34 @@ class V4L2Camera:
 # 主标定流程
 # ---------------------------------------------------------------------------
 def main():
+    parser = argparse.ArgumentParser(description="Capture chessboard frames and calibrate one camera")
+    parser.add_argument(
+        "--device",
+        default=CAMERA_DEVICE,
+        help="V4L2 camera device (current left wrist: /dev/video2; chest: /dev/video0)",
+    )
+    parser.add_argument("--width", type=int, default=CAMERA_WIDTH)
+    parser.add_argument("--height", type=int, default=CAMERA_HEIGHT)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output .npz path (default: legacy camera_intrinsics.npz; use a distinct filename for the chest camera)",
+    )
+    args = parser.parse_args()
+    if args.width <= 0 or args.height <= 0:
+        parser.error("--width and --height must be positive")
+
+    camera_device = args.device
+    camera_width, camera_height = args.width, args.height
+
     print("=" * 70)
     print("  相机内参标定")
     print("=" * 70)
     print(f"\n配置:")
     print(f"  棋盘格: {CHESSBOARD_COLS}x{CHESSBOARD_ROWS} 内部角点")
     print(f"  格子大小: {SQUARE_SIZE*1000:.0f}mm")
+    print(f"  摄像头设备: {camera_device}")
+    print(f"  图像尺寸: {camera_width}x{camera_height}")
     print(f"  目标图像数: {TARGET_IMAGES}")
     print(f"  最少图像数: {MIN_IMAGES}")
     print("\n📋 操作步骤:")
@@ -110,7 +136,7 @@ def main():
 
     input("\n按回车开始连接摄像头...")
 
-    cap = V4L2Camera(CAMERA_DEVICE, width=CAMERA_WIDTH, height=CAMERA_HEIGHT)
+    cap = V4L2Camera(camera_device, width=camera_width, height=camera_height)
     try:
         cap.connect()
     except Exception as e:
@@ -194,7 +220,7 @@ def main():
     print("\n🔧 正在计算内参...")
     ret, K, dist, rvecs, tvecs = cv2.calibrateCamera(
         objpoints, imgpoints,
-        (CAMERA_WIDTH, CAMERA_HEIGHT),
+        (camera_width, camera_height),
         None, None
     )
 
@@ -215,7 +241,7 @@ def main():
     mean_error = total_error / len(objpoints)
 
     # 保存结果
-    save_path = Path.home() / ".cache/lerobot/camera_intrinsics.npz"
+    save_path = args.output or Path.home() / ".cache/lerobot/camera_intrinsics.npz"
     save_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
         save_path,
@@ -225,8 +251,8 @@ def main():
         fy=fy,
         cx=cx,
         cy=cy,
-        width=CAMERA_WIDTH,
-        height=CAMERA_HEIGHT,
+        width=camera_width,
+        height=camera_height,
         mean_reprojection_error=mean_error,
         num_images=captured_count,
     )

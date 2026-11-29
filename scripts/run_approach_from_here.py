@@ -33,11 +33,11 @@ from test_analytic_ibvs import (
 from vision_scene_analyzer import capture_jpeg
 from visual_approach import claw_to_target, run_visual_approach
 
-OUT = Path("/tmp/approach_from_here")
+OUT = Path(os.environ.get("APPROACH_FROM_HERE_OUT", "/tmp/approach_from_here"))
 TARGET = os.environ.get("ACT_STEREO_TARGET", "绿色POWER翘板塑料本体中心")
 LIFT_DEV = os.environ.get(
     "LIFT_CAMERA_DEVICE",
-    "/dev/v4l/by-id/usb-ZSKJ-260319-K_Integrated_Webcam_HD-video-index0",
+    "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0",
 )
 
 

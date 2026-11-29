@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -83,20 +84,63 @@ def _stop_lekiwi() -> None:
 def chassis_forward(
     delta_m: float,
     *,
+    speed_mps: float | None = None,
     x_vel_mps: float | None = None,
     settle_s: float = 0.45,
     zmq_addr: str = DEFAULT_ZMQ,
     manage_lekiwi: bool | None = None,
 ) -> dict[str, Any]:
-    """按开环时长沿 +X 走约 delta_m（负值后退）。"""
+    """按开环时长沿已校准的机体前向轴走约 delta_m（负值后退）。"""
+    delta_m = float(delta_m)
+    if not math.isfinite(delta_m):
+        raise ValueError("delta_m 必须是有限数值")
+    mapping_confirmed = os.environ.get("CHASSIS_FORWARD_MAPPING_CONFIRMED", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not mapping_confirmed:
+        raise RuntimeError(
+            "底盘前进映射尚未确认：最近一次实机 x.vel 测试表现为向左移动。"
+            "核实并校准方向后，才可设置 CHASSIS_FORWARD_MAPPING_CONFIRMED=1。"
+        )
+    axis = os.environ.get("CHASSIS_FORWARD_AXIS", "").strip().lower()
+    try:
+        axis_sign = int(os.environ.get("CHASSIS_FORWARD_SIGN", ""))
+    except ValueError as exc:
+        raise RuntimeError(
+            "已确认前进映射时，必须将 CHASSIS_FORWARD_SIGN 显式设为 1 或 -1。"
+        ) from exc
+    if axis not in {"x", "y"}:
+        raise RuntimeError(
+            "已确认前进映射时，必须将 CHASSIS_FORWARD_AXIS 显式设为 x 或 y。"
+        )
+    if axis_sign not in {-1, 1}:
+        raise RuntimeError("CHASSIS_FORWARD_SIGN 必须为 1 或 -1。")
     if abs(delta_m) < 0.005:
         return {"ok": True, "delta_m": 0.0, "skipped": True}
 
-    vel = float(x_vel_mps if x_vel_mps is not None else os.environ.get("CHASSIS_X_VEL", "0.08"))
+    if speed_mps is not None and x_vel_mps is not None:
+        raise ValueError("请只提供 speed_mps；x_vel_mps 仅为旧调用兼容参数")
+    vel = float(
+        speed_mps
+        if speed_mps is not None
+        else x_vel_mps
+        if x_vel_mps is not None
+        else os.environ.get("CHASSIS_FORWARD_SPEED", os.environ.get("CHASSIS_X_VEL", "0.08"))
+    )
     if vel <= 0:
-        raise ValueError("x_vel_mps 必须为正")
+        raise ValueError("speed_mps 必须为正")
+    if not math.isfinite(vel):
+        raise ValueError("speed_mps 必须是有限数值")
+    max_speed = float(os.environ.get("CHASSIS_MAX_FORWARD_SPEED_MPS", "0.08"))
+    if not math.isfinite(max_speed) or max_speed <= 0 or vel > max_speed:
+        raise ValueError(f"speed_mps 必须在 0..{max_speed:g} 范围内")
 
     max_step = float(os.environ.get("CHASSIS_MAX_FORWARD_M", "0.25"))
+    if not math.isfinite(max_step) or max_step <= 0:
+        raise ValueError("CHASSIS_MAX_FORWARD_M 必须为正的有限数值")
     if abs(delta_m) > max_step + 1e-9:
         raise RuntimeError(f"单次前进 {delta_m:.3f}m 超过上限 {max_step:.3f}m，拒绝发送")
 
@@ -109,7 +153,7 @@ def chassis_forward(
         # PUSH 无接收方时仍会“发送成功”；先确认 5555 有人在听，避免空转报 ok。
         _assert_lekiwi_listening(zmq_addr)
 
-        sign = 1.0 if delta_m > 0 else -1.0
+        sign = (1.0 if delta_m > 0 else -1.0) * axis_sign
         duration = abs(delta_m) / vel
         ctx = zmq.Context()
         sock = ctx.socket(zmq.PUSH)
@@ -117,12 +161,14 @@ def chassis_forward(
         sock.connect(zmq_addr)
         # 给 PULL 侧一点建链时间
         time.sleep(0.15)
-        payload_move = {"x.vel": sign * vel, "y.vel": 0.0, "theta.vel": 0.0}
+        payload_move = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
+        payload_move[f"{axis}.vel"] = sign * vel
         payload_stop = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
         stop_json = json.dumps(payload_stop)
         t0 = time.perf_counter()
         sent = 0
         stopped = 0
+        stop_error: str | None = None
         try:
             while time.perf_counter() - t0 < duration:
                 sock.send_string(json.dumps(payload_move))
@@ -130,13 +176,13 @@ def chassis_forward(
                 time.sleep(0.05)
         finally:
             # 无论正常结束还是异常，都必须连发零速度；host 崩了也尽量刷停。
-            try:
-                for _ in range(30):
+            for _ in range(30):
+                try:
                     sock.send_string(stop_json)
                     stopped += 1
-                    time.sleep(0.05)
-            except Exception as exc:
-                print(f"chassis_forward 停轮发送异常：{exc}", flush=True)
+                except Exception as exc:
+                    stop_error = stop_error or str(exc)
+                time.sleep(0.05)
             try:
                 sock.close(0)
             except Exception:
@@ -147,13 +193,17 @@ def chassis_forward(
                 pass
             time.sleep(max(0.0, settle_s))
         return {
-            "ok": True,
+            "ok": stop_error is None and stopped == 30,
             "delta_m": float(delta_m),
             "x_vel_mps": vel,
+            "speed_mps": vel,
+            "forward_axis": axis,
+            "forward_axis_sign": axis_sign,
             "duration_s": duration,
             "zmq_addr": zmq_addr,
             "sent": sent,
             "stop_sent": stopped,
+            "stop_error": stop_error,
             "managed_lekiwi": do_manage,
         }
     finally:
