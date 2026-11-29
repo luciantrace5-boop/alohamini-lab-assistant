@@ -192,7 +192,7 @@ class LeKiwi(Robot):
             calibration=self.calibration,
         )
 
-        if not config.no_follower:
+        if not config.no_follower and not config.left_arm_only:
             self.right_bus = FeetechMotorsBus(
                 port=self.config.right_port,
                 motors={
@@ -211,7 +211,12 @@ class LeKiwi(Robot):
             self._right_arm_state_keys = ()
         else:
             self.left_arm_motors  = [m for m in self.left_bus.motors        if m.startswith("arm_left_")]
-            self.right_arm_motors = [m for m in self.right_bus.motors if m.startswith("arm_right_")]
+            if self.right_bus is not None:
+                self.right_arm_motors = [m for m in self.right_bus.motors if m.startswith("arm_right_")]
+            else:
+                # Left-arm-only: right bus is not created, so there are no right arm motors.
+                self.right_arm_motors = []
+                self._right_arm_state_keys = ()
 
         self.base_motors = [m for m in self.left_bus.motors if m.startswith("base_")]
 
