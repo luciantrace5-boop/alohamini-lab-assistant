@@ -1,0 +1,23 @@
+{
+  "A_px_m": 171.2415734632099,
+  "setback_m": 0.17799999999999994,
+  "rms_px": 1.505512351685211,
+  "max_abs_px": 2.268195546596459,
+  "max_rel_err": 0.018591766775380814,
+  "predicted_px": [
+    252.56869242361344,
+    195.0359606642482,
+    145.36636117420196,
+    124.26819554659646
+  ],
+  "n_points": 4,
+  "distance_range_m": [
+    0.5,
+    1.2
+  ],
+  "source": "C:\\Users\\SJT20\\Documents\\ChatGPT\\AlohaMini\u5177\u8eab\u667a\u80fd\u9879\u76ee\\work\\demo_closedloop\\scope_points.json",
+  "stop_rows": {
+    "0.60": 220.1048502097814,
+    "0.45": 272.6776647503343
+  }
+}

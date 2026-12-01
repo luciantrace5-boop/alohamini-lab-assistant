@@ -1,0 +1,10 @@
+{
+  "note": "tape = robot frontmost point to table edge; w_px = VLM oscilloscope bbox width (largest reachable distance is 1.20 m: another table edge is behind the robot)",
+  "camera": "chest 170428 / video6, 640x480, fixed mount",
+  "points": [
+    { "d_m": 0.50, "w_px": 252, "frame": "calib_050.jpg", "conf": 0.95 },
+    { "d_m": 0.70, "w_px": 196, "frame": "calib_070.jpg", "conf": 0.95 },
+    { "d_m": 1.00, "w_px": 147, "frame": "calib_100.jpg", "conf": 0.95 },
+    { "d_m": 1.20, "w_px": 122, "frame": "calib_120.jpg", "conf": 0.95 }
+  ]
+}

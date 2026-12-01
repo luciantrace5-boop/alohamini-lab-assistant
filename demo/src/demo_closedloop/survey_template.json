@@ -1,0 +1,19 @@
+{
+  "_units": {
+    "ground": "[X forward metres, Y left metres] measured from the robot's frontmost point projected on the floor",
+    "pixel": "[u, v] pixels, origin top-left, from the original 640x480 frame"
+  },
+  "_how_to_fill": "one entry per tape mark; pixel coords can be filled by hand or by the operator, or left for the AI to read off the frame",
+  "frame": "frames/2026-11-23-chest-fixed.jpg",
+  "camera": "/dev/video0 chest cam, final locked pose",
+  "cx": 320.0,
+  "cy": 240.0,
+  "points": [
+    { "label": "A", "ground": [0.6, 0.0], "pixel": [320, 470] },
+    { "label": "B", "ground": [1.0, -0.35], "pixel": [230, 430] },
+    { "label": "C", "ground": [1.0, 0.35], "pixel": [410, 430] },
+    { "label": "D", "ground": [1.4, 0.0], "pixel": [320, 405] },
+    { "label": "E", "ground": [1.8, -0.4], "pixel": [190, 390] },
+    { "label": "F", "ground": [1.8, 0.4], "pixel": [450, 390] }
+  ]
+}
