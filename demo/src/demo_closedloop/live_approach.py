@@ -305,15 +305,21 @@ class LoopResult:
 
 def run_loop(source, tracker, model: dict, guard, sink,
              realtime: bool = False, fps: float = 25.0,
-             max_steps: int | None = None) -> LoopResult:
+             max_steps: int | None = None,
+             zero_hold_steps: int = 20) -> LoopResult:
     """Drive tracker -> distance -> guard -> sink until the source runs dry.
 
     `realtime=True` paces the loop at `fps` (live camera); otherwise it runs as
     fast as possible (replay/sim).
+
+    A live camera never runs dry, so the loop also ends once the guard has
+    commanded zero for `zero_hold_steps` consecutive frames (that is the "we have
+    stopped" signal).  Without this a live run would stream zeros forever.
     """
     res = LoopResult()
     period = 1.0 / fps if fps > 0 else 0.0
     t_next = time.monotonic()
+    zeros = 0
     while True:
         if max_steps is not None and res.steps >= max_steps:
             break
@@ -335,6 +341,7 @@ def run_loop(source, tracker, model: dict, guard, sink,
         res.steps += 1
         res.speeds.append(speed)
         res.reasons.append(guard.state.last_reason)
+        zeros = zeros + 1 if speed == 0.0 else 0
         if dist is not None:
             res.tracked += 1
             res.distances.append(dist)
@@ -342,6 +349,9 @@ def run_loop(source, tracker, model: dict, guard, sink,
             if res.stop_step is None and speed == 0.0 and res.steps > 5:
                 res.stop_step = res.steps
                 res.stop_distance_m = dist
+
+        if zeros >= max(1, int(zero_hold_steps)) and res.steps > 5:
+            break
 
         if realtime:
             t_next += period

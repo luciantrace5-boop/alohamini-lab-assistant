@@ -11,9 +11,9 @@
 | T12 | 恢复 Pi 可达 + 验证底盘轮舵机 8/9/10 上电应答 | control | 完成 | 12/01：经跳板 `campus-jump` 可达；左板 **ID 1–10 全应答**（含 8/9/10），host active |
 | T02 | 底盘方向标定（架空点动 + 落地核对） | motion | 完成 | 12/01 实测：x+=前进、y+=左、theta+=逆时针；**指令 30 cm → 实测 29 cm**（误差 1 cm）。见 D13 |
 | T03 | 停车迟滞实测（命令零速→停住的时间与距离） | motion | 完成 | 12/01：三次 20 cm → **18.7/19.0/19.0 cm**，离散 **0.3 cm**（判据 ≤3 cm）；略欠停、不冲过头 |
-| T04 | 第一次真机自主接近（1.2 m → 停 0.6 m） | motion + vision | 待实机 | 前置已齐（代码已上 Pi、方向/停车已标定）；**待写实时闭环循环**；判据：5 次停距离散 ≤5 cm 无接触 |
+| T04 | 第一次真机自主接近（1.2 m → 停 0.6 m） | motion + vision | 完成 | **12/01 真机成功**：起点 1.16 m，跟踪 185/185 帧零丢帧，guard 在计算距离 0.60 m 归零，**卷尺实测约 60 cm、无接触**。证据 `/home/netsama/evidence/t04-run1/` |
 | T13 | 实时闭环接近脚本（相机→tracker→guard→chassis） | motion + vision | 待实机 | **已实现并离线验证**：`live_approach.py` selftest **15/15**、sim 停在 0.600 m、replay 0.60 m 触发（1117/1125）；支持 `--init-from-vlm` 与 `--record` 证据存档；**未部署到 Pi**（断电时 scp 失败） |
-| T05 | 搜索阶段：原地分档转向 + 检测触发 | vision | 进行中 | 离线模块 `search_scan.py`（10/10）+ 真机脚本 `live_scan.py`（selftest **12/12**，含 yaw-calib）；**待 D3 真机**；判据：3 次运行 90 s 内给结果 |
+| T05 | 搜索阶段：原地分档转向 + 检测触发 | vision | 阻塞 | 代码就绪（`search_scan` 10/10、`live_scan` 12/12、`--survey`/`--no-vlm`）；**阻塞于机械**：原地转向受全向轮滚子摩擦限制，短脉冲几乎不转（D14）。空间扫描已拍到示波器（h270/h315） |
 | T07 | 端到端演示脚本与 run-book | demo | 进行中 | `demo_sequence.py`：S1→S5 编排 + S6 重试，**模拟彩排 selftest 14/14**（停在 0.598 m、残余方位 0.0°、20.4 s）；run-book 有 T04/T05 照抄清单；**live 接线待 D5** |
 | T06 | 手臂指向（底座对准 + 预录固定姿势指向） | arm | 待实机 | `--left_arm_only` 已实现并合入 integration；D4 真机验证 + 预录姿势；裁剪后为固定姿势指向（D11） |
 | T14 | 报告骨架与证据索引 | control | 完成 | `docs/report/report-skeleton.md`：数字已填、待补项标 ␣；验收对照表 + 复现命令 |

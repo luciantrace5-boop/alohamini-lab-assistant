@@ -55,18 +55,26 @@ SEND_INTERVAL_S = 0.05
 # --------------------------------------------------------------------------
 
 class YawController:
-    """Open-loop in-place turns through the lekiwi host ZMQ command socket."""
+    """Open-loop in-place turns through the lekiwi host ZMQ command socket.
 
-    def __init__(self, addr: str = DEFAULT_ADDR, deg_per_s: float = 20.0,
-                 go: bool = False) -> None:
-        if deg_per_s <= 0:
-            raise SystemExit("deg_per_s must be positive (measure it with yaw-calib)")
-        if deg_per_s > MAX_YAW_DPS:
-            raise SystemExit(
-                f"deg_per_s {deg_per_s} > cap {MAX_YAW_DPS}; recalibrate or raise the cap deliberately"
-            )
+    Two different rates matter and must NOT be conflated (learned on hardware
+    2026-12-01: commanding 10 deg/s produced only 6.11 deg/s of real rotation):
+
+        cmd_dps     -- the theta.vel value we send, in deg/s
+        actual_dps  -- how fast the robot really turns at that command
+
+    The turn duration uses `actual_dps`; the payload uses `cmd_dps`.
+    """
+
+    def __init__(self, addr: str = DEFAULT_ADDR, cmd_dps: float = 10.0,
+                 actual_dps: float = 10.0, go: bool = False) -> None:
+        if cmd_dps <= 0 or actual_dps <= 0:
+            raise SystemExit("cmd_dps and actual_dps must be positive (measure with yaw-calib)")
+        if cmd_dps > MAX_YAW_DPS:
+            raise SystemExit(f"cmd_dps {cmd_dps} > cap {MAX_YAW_DPS}")
         self.addr = addr
-        self.deg_per_s = float(deg_per_s)
+        self.cmd_dps = float(cmd_dps)
+        self.actual_dps = float(actual_dps)
         self.go = bool(go)
         self.sent_frames = 0
         self.turned_deg = 0.0
@@ -126,27 +134,44 @@ class YawController:
             raise SystemExit(f"单次转向 {delta:.1f} deg 超过上限 {MAX_TURN_DEG}，拒绝")
 
         sign = 1.0 if delta > 0 else -1.0
-        duration = abs(delta) / self.deg_per_s
+        duration = abs(delta) / self.actual_dps
         if not self.go:
             print(f"  [dry-run] 从 {current_heading_deg:+.0f} 转到 {target_heading_deg:+.0f}"
-                  f"（{'左' if sign > 0 else '右'} {abs(delta):.0f} deg，约 {duration:.2f}s）")
+                  f"（{'左' if sign > 0 else '右'} {abs(delta):.0f} deg，"
+                  f"命令 {self.cmd_dps:g} deg/s 持续 {duration:.2f}s）")
             return float(target_heading_deg)
 
-        payload = json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": sign * self.deg_per_s})
+        # Fresh socket per turn.  Reusing one PUSH socket across turns was observed
+        # to stop working after the first turn on the real robot (2026-12-01),
+        # while a fresh connection always turned.  Cheap and reliable.
+        import zmq
+
+        ctx = zmq.Context()
+        sock = ctx.socket(zmq.PUSH)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.connect(self.addr)
+        time.sleep(0.2)
+
+        payload = json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": sign * self.cmd_dps})
         stop = json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
         t0 = time.perf_counter()
         try:
             while time.perf_counter() - t0 < duration:
-                self._sock.send_string(payload)
+                sock.send_string(payload)
                 self.sent_frames += 1
                 time.sleep(SEND_INTERVAL_S)
         finally:
             for _ in range(10):
                 try:
-                    self._sock.send_string(stop)
+                    sock.send_string(stop)
                 except Exception:
                     pass
                 time.sleep(SEND_INTERVAL_S)
+            try:
+                sock.close(0)
+                ctx.term()
+            except Exception:
+                pass
         self.turned_deg += delta
         time.sleep(settle_s)  # let the chassis stop and the camera settle
         return float(target_heading_deg)
@@ -201,7 +226,7 @@ def mode_selftest(argv: list[str]) -> int:
         """Records commanded deltas instead of sending them."""
 
         def __init__(self):
-            super().__init__(go=True, deg_per_s=20.0)
+            super().__init__(go=True, cmd_dps=10.0, actual_dps=10.0)
             self.calls: list[float] = []
 
         def turn_to(self, target, current, settle_s=0.0):
@@ -252,16 +277,20 @@ def mode_selftest(argv: list[str]) -> int:
 
     # caps
     try:
-        YawController(go=False, deg_per_s=20.0).turn_to(200.0, 0.0)
+        YawController(go=False, cmd_dps=10.0).turn_to(200.0, 0.0)
         checks.append(("turn cap rejects 200 deg", False))
     except SystemExit:
         checks.append(("turn cap rejects 200 deg", True))
 
     try:
-        YawController(go=False, deg_per_s=100.0)
-        checks.append(("yaw speed cap rejects 100 dps", False))
+        YawController(go=False, cmd_dps=100.0)
+        checks.append(("yaw command cap rejects 100 dps", False))
     except SystemExit:
-        checks.append(("yaw speed cap rejects 100 dps", True))
+        checks.append(("yaw command cap rejects 100 dps", True))
+
+    # duration must use actual_dps, not cmd_dps
+    slow = YawController(go=False, cmd_dps=10.0, actual_dps=5.0)
+    checks.append(("cmd/actual are separate", slow.cmd_dps == 10.0 and slow.actual_dps == 5.0))
 
     y3 = FakeYaw()
     y3.turn_to(0.0, 45.0)
@@ -334,20 +363,72 @@ def mode_scan(argv: list[str]) -> int:
     ap.add_argument("--camera", required=True, help="by-id path")
     ap.add_argument("--step-deg", type=float, default=45.0)
     ap.add_argument("--count", type=int, default=8)
-    ap.add_argument("--deg-per-s", type=float, default=20.0, help="用 yaw-calib 测出来的值")
+    ap.add_argument("--deg-per-s", type=float, default=None,
+                    help="(兼容旧参数) 同时当作 cmd 和 actual 速率")
+    ap.add_argument("--cmd-dps", type=float, default=10.0, help="命令的 theta.vel (deg/s)")
+    ap.add_argument("--actual-dps", type=float, default=6.1,
+                    help="用 yaw-calib 量出的真实转速（2026-12-01 实测：命令 10 -> 实际 6.11）")
     ap.add_argument("--settle-s", type=float, default=0.8)
     ap.add_argument("--addr", default=DEFAULT_ADDR)
     ap.add_argument("--record", type=Path, default=None)
+    ap.add_argument("--survey", action="store_true",
+                    help="不因命中而停止：扫完全部档位并记录每档的检测结果（空间分析用）")
+    ap.add_argument("--no-vlm", action="store_true",
+                    help="只转+抓帧存图，不调用云端 VLM。之后可离线对图片跑识别（避开 VLM 超时）")
     ap.add_argument("--go", action="store_true")
     args = ap.parse_args(argv)
 
     angles = search_scan.build_scan_angles(args.step_deg, args.count)
     cam = CameraFrames(args.camera)
-    yaw = YawController(args.addr, deg_per_s=args.deg_per_s, go=args.go)
-    detector = make_vlm_detector() if args.go else search_scan.EmptyDetector()
+    cmd_dps = args.deg_per_s if args.deg_per_s is not None else args.cmd_dps
+    actual_dps = args.deg_per_s if args.deg_per_s is not None else args.actual_dps
+    yaw = YawController(args.addr, cmd_dps=cmd_dps, actual_dps=actual_dps, go=args.go)
+    if args.no_vlm:
+        detector = search_scan.EmptyDetector()
+    elif args.go:
+        detector = make_vlm_detector()
+    else:
+        detector = search_scan.EmptyDetector()
 
     heading = {"deg": 0.0}
     shots = {"n": 0}
+    survey_rows: list[dict] = []
+
+    class _SurveyRecorder:
+        """Wraps a detector: records every answer, always reports "not found"
+        so the sweep does not stop early."""
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        def detect(self, frame):
+            try:
+                det = self.inner.detect(frame)
+            except Exception as exc:  # VLM timeout / API error must not kill the sweep
+                survey_rows.append({
+                    "heading_deg": heading["deg"], "found": False, "conf": None,
+                    "bbox": None, "bearing_deg": None, "error": f"{type(exc).__name__}: {exc}",
+                })
+                print(f"  [warn] VLM 失败: {type(exc).__name__}", flush=True)
+                return search_scan.Detection(False, meta={"error": str(exc)})
+            row = {
+                "heading_deg": None,          # filled below by the caller context
+                "found": bool(det.found),
+                "conf": det.conf,
+                "bbox": None if det.bbox is None else [float(v) for v in det.bbox],
+                "bearing_deg": None,
+            }
+            if det.found and det.bbox is not None:
+                cx = (det.bbox[0] + det.bbox[2]) / 2.0
+                import math as _m
+                off = (cx - 320.0) / 320.0
+                row["bearing_deg"] = -_m.degrees(_m.atan(off * _m.tan(_m.radians(30.0))))
+            row["heading_deg"] = heading["deg"]
+            survey_rows.append(row)
+            return search_scan.Detection(False, conf=det.conf, meta={"survey": True})
+
+    if args.survey:
+        detector = _SurveyRecorder(detector)
 
     def grab():
         frame = cam.read()
@@ -377,9 +458,21 @@ def mode_scan(argv: list[str]) -> int:
         print(f"FOUND heading={c.angle_deg:+.0f} deg  conf={c.conf}  bbox={c.bbox}")
     else:
         print(f"NOT_FOUND swept={res.scanned_angles}")
+
+    if args.survey:
+        print("\n=== 空间扫描结果（每档）===")
+        hits = []
+        for row in survey_rows:
+            tag = (f"HIT conf={row['conf']} bbox={row['bbox']} "
+                   f"bearing={row['bearing_deg']:+.1f}deg"
+                   if row["found"] else "-")
+            print(f"  heading {row['heading_deg']:+6.1f} deg : {tag}")
+            if row["found"]:
+                hits.append(row)
+        print(f"\n命中 {len(hits)}/{len(survey_rows)} 档")
     if args.record is not None:
         args.record.mkdir(parents=True, exist_ok=True)
-        (args.record / "scan.json").write_text(json.dumps({
+        payload = {
             "found": res.found,
             "candidate": None if res.candidate is None else {
                 "angle_deg": res.candidate.angle_deg,
@@ -387,9 +480,14 @@ def mode_scan(argv: list[str]) -> int:
                 "conf": res.candidate.conf,
             },
             "scanned_angles": res.scanned_angles,
-            "deg_per_s": args.deg_per_s,
+            "cmd_dps": cmd_dps,
+            "actual_dps": actual_dps,
             "sent_to_robot": bool(args.go),
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        }
+        if args.survey:
+            payload["survey"] = survey_rows
+        (args.record / "scan.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if res.found else 1
 
 
