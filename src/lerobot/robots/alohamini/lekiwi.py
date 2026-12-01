@@ -457,7 +457,9 @@ class LeKiwi(Robot):
         for name in self.base_motors:
             self.left_bus.write("Operating_Mode", name, OperatingMode.VELOCITY.value)
 
-        #self.left_bus.enable_torque()
+        # 2026-12-01 实测：不使能扭矩时速度指令收到但轮子不转（见 DECISIONS D12）。
+        # 底盘是速度模式，必须显式使能扭矩。
+        self.left_bus.enable_torque()
 
         if self.right_bus:
             self.right_bus.disable_torque()
