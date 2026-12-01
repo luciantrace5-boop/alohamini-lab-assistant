@@ -431,7 +431,15 @@ def mode_scan(argv: list[str]) -> int:
         detector = _SurveyRecorder(detector)
 
     def grab():
+        # V4L2/OpenCV keeps a small queue of frames.  Right after a turn the next
+        # read() still returns a pre-turn frame (observed on hardware 2026-12-01:
+        # a 4-step sweep produced four identical images).  Drain a few frames so
+        # the one we keep is post-turn.
         frame = cam.read()
+        for _ in range(5):
+            nxt = cam.read()
+            if nxt is not None:
+                frame = nxt
         shots["n"] += 1
         if args.record is not None and frame is not None:
             from PIL import Image
