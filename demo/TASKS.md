@@ -13,9 +13,10 @@
 | T03 | 停车迟滞实测（命令零速→停住的时间与距离） | motion | 完成 | 12/01：三次 20 cm → **18.7/19.0/19.0 cm**，离散 **0.3 cm**（判据 ≤3 cm）；略欠停、不冲过头 |
 | T04 | 第一次真机自主接近（1.2 m → 停 0.6 m） | motion + vision | 待实机 | 前置已齐（代码已上 Pi、方向/停车已标定）；**待写实时闭环循环**；判据：5 次停距离散 ≤5 cm 无接触 |
 | T13 | 实时闭环接近脚本（相机→tracker→guard→chassis） | motion + vision | 待实机 | **已实现并离线验证**：`live_approach.py` selftest **15/15**、sim 停在 0.600 m、replay 0.60 m 触发（1117/1125）；支持 `--init-from-vlm` 与 `--record` 证据存档；**未部署到 Pi**（断电时 scp 失败） |
-| T05 | 搜索阶段：原地分档转向 + 检测触发 | vision | 进行中 | D0 模块已实现（search_scan.py，10/10 自检 + 回放验证，合入 a00a0bf）；D3（12/2）真机接 chassis_yaw + 真 VLM，量单档延迟定档数（VLM 8 档最坏可能超 90 s）；判据：3 次运行 90 s 内给结果 |
-| T06 | 手臂指向（底座对准 + 预录固定姿势指向） | arm | 进行中 | D4（12/3）真机；D0 离线预研实现 `--left_arm_only`（worktree sess/arm，待实机）；裁剪后固定姿势指向（D11） |
-| T07 | 端到端演示脚本与 run-book | demo | 待办 | D5（12/4）；D0 起骨架；判据：跑通一次完整流程不中断 |
+| T05 | 搜索阶段：原地分档转向 + 检测触发 | vision | 进行中 | 离线模块 `search_scan.py`（10/10）+ 真机脚本 `live_scan.py`（selftest **12/12**，含 yaw-calib）；**待 D3 真机**；判据：3 次运行 90 s 内给结果 |
+| T07 | 端到端演示脚本与 run-book | demo | 进行中 | `demo_sequence.py`：S1→S5 编排 + S6 重试，**模拟彩排 selftest 14/14**（停在 0.598 m、残余方位 0.0°、20.4 s）；run-book 有 T04/T05 照抄清单；**live 接线待 D5** |
+| T06 | 手臂指向（底座对准 + 预录固定姿势指向） | arm | 待实机 | `--left_arm_only` 已实现并合入 integration；D4 真机验证 + 预录姿势；裁剪后为固定姿势指向（D11） |
+| T14 | 报告骨架与证据索引 | control | 完成 | `docs/report/report-skeleton.md`：数字已填、待补项标 ␣；验收对照表 + 复现命令 |
 | T08 | 与导航组接口契约（体坐标增量 / 速度通道 / 停止延迟） | control | 阻塞 | 清单已发同学（`docs/handoff/nav-group-questions.md`）；三天无回话用自有底盘控制 |
 | T09 | 交付日期确认与倒排 | control | 完成 | **2026-12-06**，日程 `docs/plan-7day.md`（已重排确认） |
 | T10 | 相机曝光/增益固定（避免中途亮度跳变） | vision | 完成 | 已砍掉：D02 梯度跟踪已免疫 63 灰度跳变（D11） |
