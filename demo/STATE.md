@@ -70,9 +70,16 @@
 - **Git 代理（2026-12-01 修正）**：全局 `http.proxy`/`https.proxy` 必须指向
   **`http://127.0.0.1:7897`**（旧值 `10808` 端口没在监听，会让 push 报 "Failed to connect ... via 127.0.0.1"）。
   直连 github.com:443 会被 reset，必须走代理。
-- **远端仓库**：`repos/vision` → <https://github.com/luciantrace5-boop/alohamini-lab-assistant>，
-  `main` 与 `integration` 均已更新到 `da9acfd`（2026-12-01，人授权）。
-  **控制仓库（本文档所在目录）没有 remote**，文档尚未上云。
+- **远端仓库（单仓库方案）**：`repos/vision` → <https://github.com/luciantrace5-boop/alohamini-lab-assistant>。
+  `main` 与 `integration` 同步更新（2026-12-01 人授权）。
+  **控制仓库的文档/代码会同步进该仓库的 `demo/` 子目录**（不新开仓库）：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/sync-demo-to-vision.ps1
+  git -C repos/vision add demo && git -C repos/vision commit -m "docs: sync demo/"
+  git -C repos/vision push origin integration:integration
+  git -C repos/vision push origin integration:main
+  ```
+  控制仓库本身不建远端：本地是编辑来源，`demo/` 是发布副本。
 - 视觉 key 在 **Pi 上**：`~/.config/alohamini/vision.env`。Windows 本地没有。
 - **本地 Python 坑**：PATH 上的 `python` = `D:\tools\python.exe`（3.14 **alpha**，跑 numpy/Pillow 会段错误 0xC0000005）。
   跑 `src/demo_closedloop` 用 DSH 自带 python（3.12，numpy 2.3.5 + Pillow 12.3.0）。

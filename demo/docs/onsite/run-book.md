@@ -89,6 +89,49 @@ $PY live_approach.py live \
 | 冲过头/没停 | 立刻 `scripts/_pi_chassis_stop_now.py`；把 `--stop-at` 提到 0.70 |
 | 相机抓帧失败 | 查 by-id、查是否被别的进程占用 |
 
+## 3B. T05 实机搜索 —— 执行步骤（2026-12-01 准备）
+
+搜索是**原地分档转向 + 每档抓帧 + VLM 判断**，命中即停。脚本 `live_scan.py`。
+
+### 3B.1 先标定"转多快"（每场一次，3 分钟）
+
+开环转向是按时间积分的，所以必须知道 `deg_per_s`：
+
+```bash
+$PY live_scan.py yaw-calib --dps 10 --dur 3 --go     # 命令 30°，你量实际角度 A
+# deg_per_s = A / 3
+```
+
+判据：量出的角度应为 25–35°（10 deg/s × 3 s）。若明显偏离，说明实速与命令不符，
+用实测值当 `--deg-per-s`。
+
+### 3B.2 扫描（先 dry-run 看轨迹，再真跑）
+
+```bash
+# dry-run：走一遍转向序列，不发速度、不调 VLM
+$PY live_scan.py scan --camera /dev/v4l/by-id/usb-170428-...-index0 --deg-per-s <A/3>
+
+# 真跑（需锁 + 人类"可以动"）
+$PY live_scan.py scan \
+  --camera /dev/v4l/by-id/usb-170428-...-index0 \
+  --deg-per-s <A/3> --step-deg 45 --count 8 --settle-s 0.8 \
+  --record /home/netsama/evidence/$(date +%m%d-%H%M)-t05 --go
+```
+
+判据（S1）：**≤90 s 内给出候选或明确"未找到"**，并记录扫过的角度。
+
+### 3B.3 时间预算（关键）
+
+VLM 单档 5–19 s，8 档最坏 2–4 分钟，**很可能超 90 s**。现场按实际单档延迟决定档数：
+
+| 实测单档延迟 | 建议档数 | 理论总时长 |
+|---|---|---|
+| < 6 s | 8 档 × 45° | ~50 s |
+| 6–10 s | 4 档 × 90° | ~40 s |
+| > 10 s | 4 档 × 90° 或先转到预置朝向再扫 | 优先保 ≤90 s |
+
+`scan.json` 里记录了 `scanned_angles`，可直接作为"S1 判据"的证据。
+
 ## 4. 分步流程（整体演示，D5 用）
 
 | 步 | 动作 | 判据 | 填数来源 |
