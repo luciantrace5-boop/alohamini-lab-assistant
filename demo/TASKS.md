@@ -17,6 +17,7 @@
 | T07 | 端到端演示脚本与 run-book | demo | 进行中 | `demo_sequence.py`：S1→S5 编排 + S6 重试，**模拟彩排 selftest 14/14**（停在 0.598 m、残余方位 0.0°、20.4 s）；run-book 有 T04/T05 照抄清单；**live 接线待 D5** |
 | T06 | 手臂指向（底座对准 + 预录固定姿势指向） | arm | 待实机 | `--left_arm_only` 已实现并合入 integration；D4 真机验证 + 预录姿势；裁剪后为固定姿势指向（D11） |
 | T14 | 报告骨架与证据索引 | control | 完成 | `docs/report/report-skeleton.md`：数字已填、待补项标 ␣；验收对照表 + 复现命令 |
+| T15 | 实验室内巡逻搜索（沿过道分段 + 每段环视，找到即接近确认） | demo + vision | 待实机 | `lab_search.py` 已实现（selftest 6/6，已上 Pi）；判据：从过道一端出发，能自主找到示波器并停在桌前确认；**无避障传感器，需人工看护** |
 | T08 | 与导航组接口契约（体坐标增量 / 速度通道 / 停止延迟） | control | 阻塞 | 清单已发同学（`docs/handoff/nav-group-questions.md`）；三天无回话用自有底盘控制 |
 | T09 | 交付日期确认与倒排 | control | 完成 | **2026-12-06**，日程 `docs/plan-7day.md`（已重排确认） |
 | T10 | 相机曝光/增益固定（避免中途亮度跳变） | vision | 完成 | 已砍掉：D02 梯度跟踪已免疫 63 灰度跳变（D11） |

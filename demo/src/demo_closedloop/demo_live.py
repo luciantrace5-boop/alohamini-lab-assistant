@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Live end-to-end demo: search -> align -> approach -> confirm, on real hardware.
+
+`demo_sequence.py` already contains the orchestration (stages + retry + timing)
+and was validated in simulation.  This file supplies the missing piece: a
+`LiveEnv` that implements exactly the same small interface with the real camera,
+the real chassis (ZMQ) and the real VLM.
+
+    python demo_live.py selftest          # wiring checks, no hardware
+    python demo_live.py run --go          # the actual demo (needs lock + permission)
+    python demo_live.py run               # dry-run: prints what it would do
+
+Interface consumed by demo_sequence.run_demo(env):
+    now() grab() detect_scope() measure_width() width_to_distance()
+    turn_by(delta, settle_s) forward(speed) tick() point(bearing)
+
+Safety:
+  * `--go` is required for any motion; without it the chassis commands are dropped
+    and only the perception/decision path runs.
+  * Port 5555 must be listening or we refuse to start.
+  * Every exit path sends a zero burst.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import socket
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+import numpy as np
+
+import demo_sequence
+import live_approach
+import live_scan
+import search_scan
+
+DEFAULT_CAMERA = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
+DEFAULT_MODEL = Path(__file__).with_name("scope_range_model.json")
+LOOP_DT = 0.05  # 20 Hz control loop
+MAX_TRAVEL_M = 0.80      # SAFETY: never drive forward more than this in one approach
+MAX_BEARING_DEG = 20.0   # SAFETY: target drifting this far off-centre means stop
+WIDTH_DROP_RATIO = 0.85  # SAFETY: target must get bigger; a 15% drop means stop
+
+
+class LiveEnv:
+    """demo_sequence's environment interface, backed by real hardware."""
+
+    def __init__(self, camera: str = DEFAULT_CAMERA, addr: str = "tcp://127.0.0.1:5555",
+                 cmd_dps: float = 30.0, actual_dps: float = 23.75,
+                 go: bool = False, record_dir: Path | None = None,
+                 model: dict | None = None) -> None:
+        self.go = bool(go)
+        self.record_dir = Path(record_dir) if record_dir else None
+        if self.record_dir:
+            self.record_dir.mkdir(parents=True, exist_ok=True)
+        self.model = model or json.loads(DEFAULT_MODEL.read_text(encoding="utf-8"))
+
+        self.cam = live_scan.CameraFrames(camera)
+        self.yaw = live_scan.YawController(addr, cmd_dps=cmd_dps,
+                                           actual_dps=actual_dps, go=self.go)
+        self.tracker = None       # created on first successful detection
+        self._last_bbox = None
+        self._last_frame = None
+        self._misses = 0
+        self._travel_m = 0.0      # SAFETY: integrated forward distance this approach
+        self._max_width = 0.0     # SAFETY: widest target seen (must keep growing)
+        self._budget_warned = False
+        self._sock = None
+        self._ctx = None
+        self._addr = addr
+        self._t0 = time.monotonic()
+        self._shot = 0
+        self.vlm_calls = 0
+        self.vlm_failures = 0
+
+        if self.go:
+            self._open_zmq()
+
+    # -- plumbing --------------------------------------------------------
+    def _open_zmq(self) -> None:
+        parsed = urlparse(self._addr)
+        try:
+            with socket.create_connection(
+                (parsed.hostname or "127.0.0.1", parsed.port or 5555), timeout=1.0
+            ):
+                pass
+        except OSError as exc:
+            raise SystemExit(f"{self._addr} 没在监听（{exc}）。host 没起来，拒绝运动。") from exc
+        import zmq
+
+        self._ctx = zmq.Context()
+        self._sock = self._ctx.socket(zmq.PUSH)
+        self._sock.setsockopt(zmq.LINGER, 0)
+        self._sock.connect(self._addr)
+        time.sleep(0.15)
+
+    def close(self) -> None:
+        try:
+            self.cam.close()
+        except Exception:
+            pass
+        if self._sock is not None:
+            stop = json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
+            for _ in range(40):
+                try:
+                    self._sock.send_string(stop)
+                except Exception:
+                    pass
+                time.sleep(0.05)
+            try:
+                self._sock.close(0)
+                self._ctx.term()
+            except Exception:
+                pass
+            print("[live] zero burst sent", flush=True)
+
+    # -- clock -----------------------------------------------------------
+    def now(self) -> float:
+        return time.monotonic() - self._t0
+
+    def tick(self) -> None:
+        time.sleep(LOOP_DT)
+
+    # -- perception ------------------------------------------------------
+    def grab(self):
+        frame = self.cam.read()
+        for _ in range(5):  # drain the V4L2 queue: post-turn frames only
+            nxt = self.cam.read()
+            if nxt is not None:
+                frame = nxt
+        if frame is not None and self.record_dir is not None:
+            try:
+                from PIL import Image
+
+                self._shot += 1
+                Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8)).save(
+                    self.record_dir / f"shot_{self._shot:03d}.jpg", quality=85)
+            except Exception:
+                pass
+        return frame
+
+    def detect_scope(self):
+        frame = self.grab()
+        if frame is None:
+            return False, None, 0.0
+        self.vlm_calls += 1
+        try:
+            import io
+
+            from PIL import Image
+
+            import vlm_boxes
+
+            vlm_boxes.load_env(Path.home() / ".config/alohamini/vision.env")
+            img = Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8)).convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=90)
+            out = vlm_boxes.call_vision(buf.getvalue())
+        except Exception as exc:
+            self.vlm_failures += 1
+            print(f"  [vlm] 失败: {type(exc).__name__}", flush=True)
+            return False, None, 0.0
+        box = out.get("bbox") or out.get("bbox_2d") or out.get("box")
+        conf = out.get("confidence")
+        found = bool(out.get("found"))
+        px = live_approach.vlm_norm_to_px(box, demo_sequence.IMAGE_W, demo_sequence.IMAGE_H)
+        if px is not None:
+            # bbox from the VLM can be present even when "found" is false
+            # (observed 2026-12-01); treat a box as an admission it saw it.
+            found = True
+            self._last_bbox = px
+            self._last_frame = frame   # template MUST come from the same frame
+        return found, px, conf
+
+    def measure_width(self):
+        # SAFETY: once the travel budget is spent, report "no measurement" so the
+        # approach guard zeroes and the loop ends.  Without this the robot keeps
+        # driving as long as the guard believes it is still far away.
+        if self._travel_m >= MAX_TRAVEL_M:
+            if not self._budget_warned:
+                print(f"  [safety] 已前进 {self._travel_m:.2f} m，达到上限 {MAX_TRAVEL_M} m，停止", flush=True)
+                self._budget_warned = True
+            return None
+
+        frame = self.grab()
+        if frame is None:
+            return None
+        # The tracker needs (a) a box and (b) the exact frame that box came from,
+        # otherwise the template is cropped from the wrong view and never matches
+        # (observed 2026-12-02: approach stage measured nothing for a whole run).
+        if self.tracker is None:
+            if not self._init_tracker():
+                return None
+        rec = self.tracker.update(frame)
+        if rec.get("found"):
+            self._misses = 0
+            # SAFETY: the target must stay near the image centre; if the tracker
+            # latched onto something else the box drifts sideways and we must stop
+            # rather than drive toward whatever that is.
+            box = rec.get("box")
+            if box is not None:
+                cx = (float(box[0]) + float(box[2])) / 2.0
+                f = (demo_sequence.IMAGE_W / 2.0) / math.tan(math.radians(demo_sequence.FOV_DEG / 2.0))
+                bearing = -math.degrees(math.atan((cx - demo_sequence.IMAGE_W / 2.0) / f))
+                if abs(bearing) > MAX_BEARING_DEG:
+                    print(f"  [safety] 目标偏离 {bearing:+.0f} deg > {MAX_BEARING_DEG:.0f}，停止", flush=True)
+                    return None
+            w = rec.get("w")
+            if w is not None:
+                # SAFETY: while driving forward the target must grow.  A shrinking
+                # box means we are following the wrong thing (or moving away).
+                if self._max_width > 0 and w < self._max_width * WIDTH_DROP_RATIO:
+                    print(f"  [safety] 目标宽度从 {self._max_width:.0f}px 掉到 {w:.0f}px，停止", flush=True)
+                    return None
+                self._max_width = max(self._max_width, float(w))
+            return w
+        # Self-heal: a bad template (e.g. shifted box after a turn) never recovers
+        # on its own, so re-anchor from a fresh VLM detection after a few misses.
+        self._misses = getattr(self, "_misses", 0) + 1
+        if self._misses >= 3:
+            print(f"  [track] 连续丢失 {self._misses} 帧，用 VLM 重新锚定", flush=True)
+            self._misses = 0
+            found, _bbox, _conf = self.detect_scope()
+            if found:
+                self.tracker = None
+                if self._init_tracker():
+                    rec2 = self.tracker.update(self._last_frame)
+                    return rec2.get("w") if rec2.get("found") else None
+        return None
+
+    def _init_tracker(self) -> bool:
+        bbox = getattr(self, "_last_bbox", None)
+        tpl_frame = getattr(self, "_last_frame", None)
+        if bbox is None or tpl_frame is None:
+            return False
+        import scope_tracker
+
+        self.tracker = scope_tracker.ScopeTracker(tuple(float(v) for v in bbox))
+        if not self.tracker.init_template(tpl_frame):
+            self.tracker = None
+            return False
+        return True
+
+    def width_to_distance(self, width_px):
+        return live_approach.width_to_distance(width_px, self.model)
+
+    # -- actuation -------------------------------------------------------
+    def turn_by(self, delta_deg: float, settle_s: float = 0.0) -> float:
+        self.yaw.turn_to(float(delta_deg), 0.0, settle_s=settle_s)
+        # The align stage turned the robot so the target should now be centred.
+        # Re-anchor the template here instead of relying on a second VLM call
+        # (which fails often and would leave us with a pre-turn template frame —
+        # the reason the approach stage measured nothing on 2026-12-02).
+        bbox = getattr(self, "_last_bbox", None)
+        if bbox is not None:
+            cx = (float(bbox[0]) + float(bbox[2])) / 2.0
+            w = float(bbox[2]) - float(bbox[0])
+            h = float(bbox[3]) - float(bbox[1])
+            # rotate the box centre by the turn, in image space
+            f = (demo_sequence.IMAGE_W / 2.0) / math.tan(math.radians(demo_sequence.FOV_DEG / 2.0))
+            psi = math.atan((cx - demo_sequence.IMAGE_W / 2.0) / f)
+            # turning left (+delta) moves objects right in the image
+            new_cx = demo_sequence.IMAGE_W / 2.0 + f * math.tan(
+                psi + math.radians(float(delta_deg)))
+            new_cx = max(w / 2.0, min(demo_sequence.IMAGE_W - w / 2.0, new_cx))
+            cy = (float(bbox[1]) + float(bbox[3])) / 2.0
+            self._last_bbox = (new_cx - w / 2.0, cy - h / 2.0, new_cx + w / 2.0, cy + h / 2.0)
+            fresh = self.grab()
+            if fresh is not None:
+                self._last_frame = fresh
+            self.tracker = None  # force re-init from the shifted box
+        return float(delta_deg)
+
+    def forward(self, speed_mps: float) -> None:
+        v = float(speed_mps)
+        # SAFETY: hard cap on how far this approach may travel.
+        if v > 0 and self._travel_m >= MAX_TRAVEL_M:
+            v = 0.0
+        if self._sock is None:
+            return
+        if v > 0:
+            self._travel_m += v * LOOP_DT
+        payload = json.dumps({"x.vel": v, "y.vel": 0.0, "theta.vel": 0.0})
+        self._sock.send_string(payload)
+
+    @property
+    def travel_m(self) -> float:
+        return self._travel_m
+
+    def point(self, bearing_deg: float) -> None:
+        # Arm pointing is out of the required scope (DECISIONS D17). The base is
+        # already aligned by the align stage, so this is a placeholder hook.
+        print(f"  [point] 底座已对准目标方位（{bearing_deg:+.1f} deg）；手臂指向为加分项，未启用",
+              flush=True)
+
+
+def ensure_tracker(env: LiveEnv, init_bbox) -> None:
+    import scope_tracker
+
+    env.tracker = scope_tracker.ScopeTracker(tuple(float(v) for v in init_bbox))
+
+
+def mode_selftest(argv: list[str]) -> int:
+    checks: list[tuple[str, bool]] = []
+    checks.append(("demo_sequence exposes run_demo", hasattr(demo_sequence, "run_demo")))
+    checks.append(("live_scan has YawController", hasattr(live_scan, "YawController")))
+    checks.append(("live_approach has vlm_norm_to_px", hasattr(live_approach, "vlm_norm_to_px")))
+    model = json.loads(DEFAULT_MODEL.read_text(encoding="utf-8"))
+    d = live_approach.width_to_distance(122.0, model)
+    checks.append(("122 px -> about 1.20 m", abs(d - 1.20) < 0.03))
+    for name, ok in checks:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+    ok = all(c[1] for c in checks)
+    print("selftest:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def mode_run(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="run")
+    ap.add_argument("--camera", default=DEFAULT_CAMERA)
+    ap.add_argument("--go", action="store_true")
+    ap.add_argument("--stop-at", type=float, default=0.60)
+    ap.add_argument("--step-deg", type=float, default=90.0)
+    ap.add_argument("--count", type=int, default=4)
+    ap.add_argument("--cmd-dps", type=float, default=30.0)
+    ap.add_argument("--actual-dps", type=float, default=23.75)
+    ap.add_argument("--record", type=Path, default=None)
+    ap.add_argument("--json-out", type=Path, default=None)
+    args = ap.parse_args(argv)
+
+    if not args.go:
+        print("[dry-run] 不加 --go 不会动。确认锁 + 人类许可后加 --go。")
+        print(f"  计划: 搜索 {args.count} 档 x {args.step_deg:.0f}°，然后对齐 + 接近到 {args.stop_at} m")
+        print(f"  转向参数: cmd {args.cmd_dps} deg/s, actual {args.actual_dps} deg/s")
+
+    model = json.loads(DEFAULT_MODEL.read_text(encoding="utf-8"))
+    env = LiveEnv(camera=args.camera, cmd_dps=args.cmd_dps, actual_dps=args.actual_dps,
+                  go=args.go, record_dir=args.record, model=model)
+    cfg = demo_sequence.DemoConfig(stop_at_m=args.stop_at, step_deg=args.step_deg,
+                                   count=args.count)
+    try:
+        res = demo_sequence.run_demo(env, cfg)
+    finally:
+        env.close()
+
+    print(f"\nsuccess={res.success} attempts={res.attempts} elapsed={res.elapsed_s:.1f}s")
+    print(f"final_distance={res.final_distance_m} bearing={res.final_bearing_deg} conf={res.confirm_conf}")
+    for s in res.log:
+        print(f"  {s.t:6.2f}s  {s.stage:14s} {s.detail}")
+    print(f"VLM calls={env.vlm_calls} failures={env.vlm_failures}")
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(res.as_dict(), ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+    return 0 if res.success else 1
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    table = {"selftest": mode_selftest, "run": mode_run}
+    if cmd not in table:
+        print(f"unknown: {cmd}")
+        return 2
+    return table[cmd](rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

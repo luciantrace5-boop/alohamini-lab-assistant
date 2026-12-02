@@ -533,13 +533,31 @@ def mode_live(argv: list[str]) -> int:
 
     init = tuple(args.init) if args.init is not None else None
     if init is None:
-        print("[init] 向 VLM 请求初始框（5-19 s，请等待）...", flush=True)
+        # The cloud VLM times out often enough that a single attempt is a coin
+        # flip (observed 2026-12-01/02).  Retry a few times with a shorter
+        # per-call timeout so a stall costs 40 s, not 2 min.
+        import os as _os
+
+        _os.environ.setdefault("VISION_API_TIMEOUT", "60")
+        last_exc = None
         frame = src.read()
         if frame is None:
             print("抓帧失败，无法取初始框")
             src.close()
             return 2
-        box, raw = init_bbox_from_vlm(frame)
+        for attempt in range(1, 4):
+            try:
+                print(f"[init] 向 VLM 请求初始框（第 {attempt}/3 次，超时 60 s）...", flush=True)
+                box, raw = init_bbox_from_vlm(frame)
+                break
+            except Exception as exc:  # timeout / network / bad JSON
+                last_exc = exc
+                print(f"[init] 第 {attempt} 次失败: {type(exc).__name__}: {exc}", flush=True)
+                box, raw = None, None
+        else:
+            print(f"VLM 连续 3 次失败，放弃（最后一次: {last_exc}）")
+            src.close()
+            return 2
         if box is None:
             print(f"VLM 没给出可用框: {json.dumps(raw, ensure_ascii=False)[:200]}")
             src.close()

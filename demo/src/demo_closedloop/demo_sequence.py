@@ -241,6 +241,38 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
         found2, bbox2, _conf2 = env.detect_scope()
         residual = bearing_from_bbox(bbox2) if found2 else 0.0
 
+        # SAFETY: never drive forward unless the target is confirmed visible and
+        # centred.  Driving on a bad bearing is how the robot headed at the wrong
+        # table on 2026-12-02.
+        if not found2:
+            res.log.append(StageLog("S2_align", env.now() - t_start,
+                                    "对齐后看不到目标 -> 不前进"))
+            continue
+        if abs(residual) > cfg.align_tol_deg:
+            stage_align(env, cfg, residual, res)
+            found3, bbox3, _conf3 = env.detect_scope()
+            residual = bearing_from_bbox(bbox3) if found3 else 999.0
+            if found3 and bbox3 is not None:
+                bbox2 = bbox3
+        if abs(residual) > cfg.align_tol_deg:
+            res.log.append(StageLog("S2_align", env.now() - t_start,
+                                    f"方位仍偏 {residual:+.1f} deg > {cfg.align_tol_deg:.0f}，不前进"))
+            continue
+
+        # SAFETY: only drive if the detected target is at a plausible distance.
+        # A box that is already very close (or absurdly far) means the detector
+        # latched onto the wrong object -- e.g. something on the neighbouring
+        # desk, which is how the robot collided on 2026-12-02.  In that case do
+        # NOT move; retry instead.
+        if bbox2 is not None:
+            width0 = float(bbox2[2]) - float(bbox2[0])
+            d0 = env.width_to_distance(width0)
+            if d0 is not None and not (cfg.stop_at_m + 0.10 <= d0 <= 2.00):
+                res.log.append(StageLog(
+                    "S2_align", env.now() - t_start,
+                    f"目标距离 {d0:.2f} m 不合理（应在 {cfg.stop_at_m + 0.10:.2f}–2.00），不前进"))
+                continue
+
         dist = stage_approach(env, cfg, res)
         res.final_distance_m = dist
 
