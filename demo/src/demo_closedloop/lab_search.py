@@ -240,6 +240,8 @@ def mode_run(argv: list[str]) -> int:
     ap.add_argument("--cmd-dps", type=float, default=30.0)
     ap.add_argument("--actual-dps", type=float, default=23.75)
     ap.add_argument("--record", type=Path, default=None)
+    ap.add_argument("--look-only", action="store_true",
+                    help="只做一次环视并报告结果，绝不前进、绝不接近（安全验证用）")
     ap.add_argument("--go", action="store_true")
     args = ap.parse_args(argv)
 
@@ -255,10 +257,21 @@ def mode_run(argv: list[str]) -> int:
     env = demo_live.LiveEnv(camera=args.camera, cmd_dps=args.cmd_dps,
                             actual_dps=args.actual_dps, go=True,
                             record_dir=args.record, model=model)
-    cfg = LabSearchConfig(waypoints=args.waypoints, step_m=args.step_cm / 100.0,
-                          headings=args.headings, stop_at_m=args.stop_at,
-                          max_total_travel_m=args.max_travel_m)
     try:
+        if args.look_only:
+            print(f"[look-only] 原地环视 {args.headings} 个方位（不前进、不接近）")
+            found, bbox, conf = look_around(env, args.headings)
+            if found:
+                bearing = demo_sequence.bearing_from_bbox(bbox)
+                print(f"RESULT: FOUND bbox={tuple(round(float(v)) for v in bbox)} "
+                      f"conf={conf:.2f} bearing={bearing:+.1f} deg")
+            else:
+                print("RESULT: NOT_FOUND（本次环视没有检测到示波器）")
+            return 0 if found else 1
+
+        cfg = LabSearchConfig(waypoints=args.waypoints, step_m=args.step_cm / 100.0,
+                              headings=args.headings, stop_at_m=args.stop_at,
+                              max_total_travel_m=args.max_travel_m)
         ok, info = run_lab_search(env, cfg)
     finally:
         env.close()
