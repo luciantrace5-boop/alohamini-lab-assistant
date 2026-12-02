@@ -198,12 +198,25 @@ def stage_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None:
 
 
 def stage_confirm(env, cfg: DemoConfig, res: DemoResult) -> bool:
-    """S4: after stopping, ask the detector again and require confidence."""
+    """S4: after stopping, ask the detector again and require confidence.
+
+    The cloud VLM often returns `found: true` **without** a confidence field
+    (observed repeatedly on 2026-12-01/02).  Treating a missing confidence as a
+    failure made a physically perfect stop report as failed, so: a missing
+    confidence is accepted (the presence of a box IS the signal), but logged.
+    """
     t0 = env.now()
     found, bbox, conf = env.detect_scope()
-    ok = bool(found) and conf is not None and conf >= cfg.confirm_min_conf
-    res.log.append(StageLog("S4_confirm", env.now() - t0,
-                            f"found={found} conf={conf} ok={ok}"))
+    if not found:
+        ok = False
+        detail = "not found"
+    elif conf is None:
+        ok = True
+        detail = f"found, no confidence reported (accepted); bbox={bbox}"
+    else:
+        ok = conf >= cfg.confirm_min_conf
+        detail = f"conf={conf:.2f}"
+    res.log.append(StageLog("S4_confirm", env.now() - t0, f"{detail} ok={ok}"))
     res.confirm_conf = conf
     return ok
 

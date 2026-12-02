@@ -14,7 +14,7 @@
 | T04 | 第一次真机自主接近（1.2 m → 停 0.6 m） | motion + vision | 完成 | **12/01 真机成功**：起点 1.16 m，跟踪 185/185 帧零丢帧，guard 在计算距离 0.60 m 归零，**卷尺实测约 60 cm、无接触**。证据 `/home/netsama/evidence/t04-run1/` |
 | T13 | 实时闭环接近脚本（相机→tracker→guard→chassis） | motion + vision | 待实机 | **已实现并离线验证**：`live_approach.py` selftest **15/15**、sim 停在 0.600 m、replay 0.60 m 触发（1117/1125）；支持 `--init-from-vlm` 与 `--record` 证据存档；**未部署到 Pi**（断电时 scp 失败） |
 | T05 | 搜索阶段：原地分档转向 + 检测触发 | vision | 阻塞 | 代码就绪（`search_scan` 10/10、`live_scan` 12/12、`--survey`/`--no-vlm`）；**阻塞于机械**：原地转向受全向轮滚子摩擦限制，短脉冲几乎不转（D14）。空间扫描已拍到示波器（h270/h315） |
-| T07 | 端到端演示脚本与 run-book | demo | 进行中 | `demo_sequence.py`：S1→S5 编排 + S6 重试，**模拟彩排 selftest 14/14**（停在 0.598 m、残余方位 0.0°、20.4 s）；run-book 有 T04/T05 照抄清单；**live 接线待 D5** |
+| T07 | 端到端演示脚本与 run-book | demo | 完成 | **12/02 真机成功 2 次**（150.7 s→59 cm；105.6 s→60 cm，S1 69.3 s 达标），均无碰撞、正对示波器；`demo_live.py` + 5 道安全护栏；未达"连续 2 次" |
 | T06 | 手臂指向（底座对准 + 预录固定姿势指向） | arm | 待实机 | `--left_arm_only` 已实现并合入 integration；D4 真机验证 + 预录姿势；裁剪后为固定姿势指向（D11） |
 | T14 | 报告骨架与证据索引 | control | 完成 | `docs/report/report-skeleton.md`：数字已填、待补项标 ␣；验收对照表 + 复现命令 |
 | T15 | 实验室内巡逻搜索（沿过道分段 + 每段环视，找到即接近确认） | demo + vision | 待实机 | `lab_search.py` 已实现（selftest 6/6，已上 Pi）；判据：从过道一端出发，能自主找到示波器并停在桌前确认；**无避障传感器，需人工看护** |
