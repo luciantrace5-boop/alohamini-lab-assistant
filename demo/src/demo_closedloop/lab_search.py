@@ -72,12 +72,16 @@ def drive_forward_m(env, meters: float, settle_s: float = 0.8) -> float:
 class LabSearchConfig:
     def __init__(self, waypoints: int = 6, step_m: float = 0.25,
                  headings: int = 4, stop_at_m: float = 0.60,
-                 max_total_travel_m: float = 1.80) -> None:
+                 max_total_travel_m: float = 1.80,
+                 route: list | None = None) -> None:
         self.waypoints = waypoints
         self.step_m = step_m
         self.headings = headings
         self.stop_at_m = stop_at_m
         self.max_total_travel_m = max_total_travel_m
+        # When set, a route script (from parse_route) replaces the straight
+        # waypoint walk -- this is what lets us patrol a U-shaped aisle.
+        self.route = route or []
 
 
 class FakeEnv:
@@ -147,6 +151,101 @@ def look_around(env, headings: int, step_deg: float = 90.0) -> tuple[bool, objec
     return False, None, 0.0
 
 
+def parse_route(spec: str) -> list[tuple[str, float]]:
+    """Parse a patrol route like "F100,T-90,F150,T180,F150".
+
+    Tokens:
+        F<cm>   drive forward that many centimetres
+        T<deg>  turn in place (positive = left / CCW, negative = right)
+        L       not needed -- a look-around runs after every token by default
+
+    This exists because the final goal is "cross the corridor and find the
+    oscilloscope", which needs a route (a U-shaped aisle), not just "drive
+    straight and look".  The route is a *script*, not a map: we still have no
+    localisation, so following it is open-loop with a human spotter.  This is
+    deliberately the cheap version -- the navigation group's map/waypoints can
+    later replace the numbers, but the execution stays ours.
+    """
+    out: list[tuple[str, float]] = []
+    for raw in spec.replace(" ", "").split(","):
+        if not raw:
+            continue
+        kind = raw[0].upper()
+        if kind not in ("F", "T"):
+            raise ValueError(f"route token must start with F or T: {raw!r}")
+        num = float(raw[1:])
+        if kind == "F" and num <= 0:
+            raise ValueError(f"forward distance must be > 0: {raw!r}")
+        out.append((kind, num))
+    if not out:
+        raise ValueError("empty route")
+    return out
+
+
+def run_route(env, cfg: LabSearchConfig, log=print):
+    """Execute a route, looking around after every token; approach on a hit."""
+    travel = 0.0
+    actions = cfg.route
+    for i, (kind, val) in enumerate(actions):
+        if hasattr(env, "waypoint"):
+            env.waypoint = i
+        log(f"[route {i + 1}/{len(actions)}] {kind}{val:+.0f} 后环视 ...")
+        if kind == "F":
+            meters = val / 100.0
+            if travel + meters > cfg.max_total_travel_m:
+                log(f"  总行程将超过 {cfg.max_total_travel_m} m，停止")
+                return False, {"travel_m": round(travel, 2), "reason": "travel_cap"}
+            drive_forward_m(env, meters)
+            travel += meters
+        else:
+            env.turn_by(val, settle_s=1.0)
+
+        found, bbox, conf = look_around(env, cfg.headings)
+        if not found:
+            log("  未找到，继续路线")
+            continue
+        ok, info = _try_approach(env, cfg, bbox, conf, log)
+        if ok:
+            info["travel_m"] = round(travel, 2)
+            return True, info
+        log("  接近未成功，继续路线")
+    return False, {"travel_m": round(travel, 2), "reason": "route_exhausted"}
+
+
+def _try_approach(env, cfg: LabSearchConfig, bbox, conf, log=print):
+    """Align + approach + confirm on a candidate. Returns (ok, info).
+
+    Shared by the plain waypoint patrol and the route patrol so the safety
+    logic lives in exactly one place.
+    """
+    dcfg = demo_sequence.DemoConfig(stop_at_m=cfg.stop_at_m, step_deg=90.0,
+                                    count=cfg.headings)
+    res = demo_sequence.DemoResult(success=False)
+    bearing = demo_sequence.bearing_from_bbox(bbox)
+    demo_sequence.stage_align(env, dcfg, bearing, res)
+
+    found2, bbox2, _conf2 = env.detect_scope()
+    if not found2:
+        return False, {"reason": "lost_after_align"}
+    residual = demo_sequence.bearing_from_bbox(bbox2)
+    if abs(residual) > dcfg.align_tol_deg:
+        demo_sequence.stage_align(env, dcfg, residual, res)
+        found2, bbox2, _conf2 = env.detect_scope()
+        residual = demo_sequence.bearing_from_bbox(bbox2) if found2 else 999.0
+    if not found2 or abs(residual) > dcfg.align_tol_deg:
+        return False, {"reason": f"bearing {residual:+.1f}"}
+
+    if bbox2 is not None:
+        d0 = env.width_to_distance(float(bbox2[2]) - float(bbox2[0]))
+        if d0 is not None and not (cfg.stop_at_m + 0.10 <= d0 <= 2.00):
+            return False, {"reason": f"distance {d0:.2f} implausible"}
+
+    dist = demo_sequence.stage_approach(env, dcfg, res)
+    ok = demo_sequence.stage_confirm(env, dcfg, res)
+    log(f"  接近完成：距离 {dist}  确认={ok}")
+    return bool(ok), {"stop_distance_m": dist, "confirmed": ok}
+
+
 def run_lab_search(env, cfg: LabSearchConfig, log=print):
     """Returns (success, info dict)."""
     travel = 0.0
@@ -166,37 +265,12 @@ def run_lab_search(env, cfg: LabSearchConfig, log=print):
             continue
 
         log(f"  发现候选：bbox={tuple(round(float(v)) for v in bbox)} conf={conf}")
-        dcfg = demo_sequence.DemoConfig(stop_at_m=cfg.stop_at_m, step_deg=90.0, count=cfg.headings)
-        res = demo_sequence.DemoResult(success=False)
-        bearing = demo_sequence.bearing_from_bbox(bbox)
-        demo_sequence.stage_align(env, dcfg, bearing, res)
-
-        found2, bbox2, _conf2 = env.detect_scope()
-        if not found2:
-            log("  对齐后看不到目标，继续巡逻")
-            continue
-        residual = demo_sequence.bearing_from_bbox(bbox2)
-        if abs(residual) > dcfg.align_tol_deg:
-            demo_sequence.stage_align(env, dcfg, residual, res)
-            found2, bbox2, _conf2 = env.detect_scope()
-            residual = demo_sequence.bearing_from_bbox(bbox2) if found2 else 999.0
-        if not found2 or abs(residual) > dcfg.align_tol_deg:
-            log(f"  方位仍偏（{residual:+.1f} deg），不前进")
-            continue
-
-        if bbox2 is not None:
-            w0 = float(bbox2[2]) - float(bbox2[0])
-            d0 = env.width_to_distance(w0)
-            if d0 is not None and not (cfg.stop_at_m + 0.10 <= d0 <= 2.00):
-                log(f"  目标距离 {d0:.2f} m 不合理，不前进")
-                continue
-
-        dist = demo_sequence.stage_approach(env, dcfg, res)
-        ok = demo_sequence.stage_confirm(env, dcfg, res)
-        info = {"waypoint": wp, "stop_distance_m": dist, "confirmed": ok,
-                "travel_m": travel, "vlm_calls": getattr(env, "vlm_calls", 0) - vlm_before}
-        log(f"  接近完成：距离 {dist}  确认={ok}")
-        return bool(ok), info
+        ok, info = _try_approach(env, cfg, bbox, conf, log)
+        if ok:
+            info.update({"waypoint": wp, "travel_m": travel,
+                         "vlm_calls": getattr(env, "vlm_calls", 0) - vlm_before})
+            return True, info
+        log("  接近未成功，继续巡逻")
     return False, {"waypoint": None, "stop_distance_m": None, "confirmed": False,
                    "travel_m": travel, "vlm_calls": getattr(env, "vlm_calls", 0) - vlm_before}
 
@@ -222,6 +296,33 @@ def mode_selftest(argv: list[str]) -> int:
     checks.append(("not found -> failure", not ok3))
     checks.append(("travel capped", info3["travel_m"] <= 1.80 + 1e-9))
 
+    # --- route (U-shaped aisle patrol) ---------------------------------
+    r = parse_route("F100,T-90,F150")
+    checks.append(("parse_route kinds", [k for k, _ in r] == ["F", "T", "F"]))
+    checks.append(("parse_route values", [v for _, v in r] == [100.0, -90.0, 150.0]))
+    checks.append(("parse_route tolerates spaces", len(parse_route(" F50 , T90 ")) == 2))
+    for bad in ("X100", "F0", "", "F"):
+        try:
+            parse_route(bad)
+            checks.append((f"parse_route rejects {bad!r}", False))
+        except ValueError:
+            checks.append((f"parse_route rejects {bad!r}", True))
+
+    # hit on the very first look -> success without travelling
+    env_r = FakeEnv(find_at_waypoint=0)
+    ok_r, info_r = run_route(env_r, LabSearchConfig(route=parse_route("F100,T-90,F100")),
+                             log=lambda *a: None)
+    checks.append(("route finds at first stop", ok_r))
+    checks.append(("route hit -> travel is 1 m (forward before look)", abs(info_r["travel_m"] - 1.0) < 1e-9))
+
+    # nothing found -> route exhausted without exceeding the travel cap
+    env_r2 = FakeEnv(find_at_waypoint=99)
+    ok_r2, info_r2 = run_route(env_r2, LabSearchConfig(route=parse_route("F100,F100,F100")),
+                               log=lambda *a: None)
+    checks.append(("route exhausted -> failure", not ok_r2))
+    checks.append(("route respects travel cap",
+                   info_r2["travel_m"] <= 1.80 + 1e-9 or info_r2.get("reason") == "travel_cap"))
+
     for name, ok in checks:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}")
     all_ok = all(c[1] for c in checks)
@@ -242,12 +343,21 @@ def mode_run(argv: list[str]) -> int:
     ap.add_argument("--record", type=Path, default=None)
     ap.add_argument("--look-only", action="store_true",
                     help="只做一次环视并报告结果，绝不前进、绝不接近（安全验证用）")
+    ap.add_argument("--route", default="",
+                    help="路线脚本，例如 F100,T-90,F150 —— 每个动作后环视一次；"
+                         "用于跨过道搜索（替代直线航点）")
     ap.add_argument("--go", action="store_true")
     args = ap.parse_args(argv)
 
+    route = parse_route(args.route) if args.route else []
+
     if not args.go:
         print("[dry-run] 不加 --go 不会动。")
-        print(f"  计划: {args.waypoints} 个航点 x (环视 {args.headings} 档 + 前进 {args.step_cm}cm)")
+        if route:
+            print("  路线: " + " -> ".join(f"{k}{v:+.0f}" for k, v in route))
+            print(f"  每个动作后环视 {args.headings} 档；找到则接近到 {args.stop_at} m")
+        else:
+            print(f"  计划: {args.waypoints} 个航点 x (环视 {args.headings} 档 + 前进 {args.step_cm}cm)")
         print(f"  总行程上限 {args.max_travel_m} m；找到后接近到 {args.stop_at} m 并确认")
         return 0
 
@@ -271,8 +381,11 @@ def mode_run(argv: list[str]) -> int:
 
         cfg = LabSearchConfig(waypoints=args.waypoints, step_m=args.step_cm / 100.0,
                               headings=args.headings, stop_at_m=args.stop_at,
-                              max_total_travel_m=args.max_travel_m)
-        ok, info = run_lab_search(env, cfg)
+                              max_total_travel_m=args.max_travel_m, route=route)
+        if route:
+            ok, info = run_route(env, cfg)
+        else:
+            ok, info = run_lab_search(env, cfg)
     finally:
         env.close()
     print("\nRESULT:", json.dumps({"success": ok, **info}, ensure_ascii=False))
