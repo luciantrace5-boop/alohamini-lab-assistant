@@ -374,6 +374,8 @@ def mode_run(argv: list[str]) -> int:
                     help="允许远距离（>1.5 m）自主接近：先正对校正，再小步粗接近")
     ap.add_argument("--square-tol", type=float, default=2.0,
                     help="正对桌沿的容差（度）")
+    ap.add_argument("--stop-width", type=float, default=0.0,
+                    help="宽度阈值停车（像素）；>0 时用它代替米制距离（D19）")
     args = ap.parse_args(argv)
 
     if not args.go:
@@ -387,7 +389,8 @@ def mode_run(argv: list[str]) -> int:
     cfg = demo_sequence.DemoConfig(stop_at_m=args.stop_at, step_deg=args.step_deg,
                                    count=args.count,
                                    allow_far_approach=bool(args.allow_far),
-                                   square_tol_deg=args.square_tol)
+                                   square_tol_deg=args.square_tol,
+                                   stop_width_px=float(args.stop_width))
     try:
         res = demo_sequence.run_demo(env, cfg)
     finally:

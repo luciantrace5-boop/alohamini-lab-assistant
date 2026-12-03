@@ -101,6 +101,11 @@ class DemoConfig:
     post_square_bearing_deg: float = 15.0
     # Never drive if the desk-edge tilt is still worse than this (degrees).
     max_drive_tilt_deg: float = 8.0
+    # Width-based stop (D19): when > 0, the approach stops once the tracked target
+    # width reaches this many pixels.  Calibrate it by standing at the desired
+    # standoff and measuring once.  This is more robust than the A/s distance model.
+    stop_width_px: float = 0.0
+    min_speed_mps: float = 0.04
 
 
 @dataclass
@@ -121,6 +126,7 @@ class DemoResult:
     final_bearing_deg: float | None = None
     pointed_bearing_deg: float | None = None
     confirm_conf: float | None = None
+    width_stop_reached: bool = False
     elapsed_s: float = 0.0
     log: list[StageLog] = field(default_factory=list)
 
@@ -132,6 +138,7 @@ class DemoResult:
             "final_bearing_deg": self.final_bearing_deg,
             "pointed_bearing_deg": self.pointed_bearing_deg,
             "confirm_conf": self.confirm_conf,
+            "width_stop_reached": self.width_stop_reached,
             "elapsed_s": round(self.elapsed_s, 2),
             "log": [s.as_dict() for s in self.log],
         }
@@ -368,6 +375,64 @@ def stage_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None:
     return dist
 
 
+def stage_approach_width(env, cfg: DemoConfig, res: DemoResult) -> float | None:
+    """S2+S3 with a WIDTH-based stop criterion (DECISIONS D19).
+
+    Why not distance: the `w = A/(d+s)` model is calibrated per oscilloscope and
+    the VLM box width is not even monotonic at range (80 px measured at both
+    0.9 m and 1.2 m on 2026-12-03).  So the final stop uses only "does the target
+    look as big as it did when we stood at the desired standoff", which is one
+    measurement per scope and independent of the A/s fit.
+
+    Each step still re-centres the target (visual servoing) before driving a
+    short distance, so the approach stays aimed at the target.
+    """
+    t0 = env.now()
+    W = float(cfg.stop_width_px)
+    steps = 0
+    misses = 0
+    last_w = None
+    while env.now() - t0 < 90.0 and steps < 4000:
+        w = env.measure_width()
+        if w is None:
+            misses += 1
+            if misses >= 3:
+                res.log.append(StageLog("S2_approach", env.now() - t0,
+                                        "跟踪丢失，停止"))
+                break
+            env.tick()
+            continue
+        misses = 0
+        last_w = float(w)
+        if last_w >= W:
+            res.width_stop_reached = True
+            res.log.append(StageLog("S2_approach", env.now() - t0,
+                                    f"宽度 {last_w:.0f} >= W_stop {W:.0f}，停车"))
+            break
+        bearing = None
+        if hasattr(env, "last_bearing"):
+            bearing = env.last_bearing()
+        if bearing is not None and abs(bearing) > cfg.servo_tol_deg:
+            env.turn_by(bearing, settle_s=cfg.settle_s)
+        ratio = last_w / W if W > 0 else 1.0
+        if ratio < 0.75:
+            v = cfg.cruise_mps
+        else:
+            # last quarter: ramp down linearly to the minimum speed
+            v = max(cfg.min_speed_mps, cfg.cruise_mps * (1.0 - ratio) / 0.25)
+        env.forward(v)
+        steps += 1
+        env.tick()
+    env.forward(0.0)
+    for _ in range(10):
+        env.forward(0.0)
+        env.tick()
+    dist = env.width_to_distance(last_w)
+    res.log.append(StageLog("S2_approach", env.now() - t0,
+                            f"steps={steps} stop_width={last_w} dist≈{dist}"))
+    return dist
+
+
 def stage_confirm(env, cfg: DemoConfig, res: DemoResult) -> bool:
     """S4: after stopping, ask the detector again and require confidence.
 
@@ -522,7 +587,10 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
                 f"目标距离 {d0:.2f} m 不合理（应在 {cfg.stop_at_m + 0.10:.2f}–{upper:.2f}），不前进"))
             continue
 
-        dist = stage_approach(env, cfg, res)
+        if cfg.stop_width_px > 0:
+            dist = stage_approach_width(env, cfg, res)
+        else:
+            dist = stage_approach(env, cfg, res)
         res.final_distance_m = dist
 
         if not stage_confirm(env, cfg, res):
@@ -535,8 +603,12 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
         # scope legitimately sits a few degrees off-centre (it is not always
         # centred on the desk).  Using align_tol here flagged a perfectly good
         # approach as failed on 2026-12-03.
-        res.success = (dist is not None and dist >= cfg.stop_at_m - 0.05
-                       and (residual is None or abs(residual) <= cfg.post_square_bearing_deg))
+        bearing_ok = (residual is None or abs(residual) <= cfg.post_square_bearing_deg)
+        if cfg.stop_width_px > 0:
+            stopped_ok = res.width_stop_reached
+        else:
+            stopped_ok = dist is not None and dist >= cfg.stop_at_m - 0.05
+        res.success = bool(bearing_ok and stopped_ok)
         res.elapsed_s = env.now() - t_start
         res.log.append(StageLog("done", res.elapsed_s, f"success={res.success}"))
         return res
@@ -779,6 +851,25 @@ def mode_selftest(argv: list[str]) -> int:
     checks.append(("far detection handled, still succeeds", res_far.success))
     checks.append(("far detection went through coarse phase", any(
         s.stage == "S2_coarse" for s in res_far.log)))
+
+    # 4e. width-based stop (D19): the approach must stop when the tracked width
+    #     reaches the calibrated W_stop, without any distance model
+    class GrowingWidthEnv(SimEnv):
+        def __init__(self):
+            super().__init__(target_bearing_deg=0.0, target_dist_m=1.20, model=model)
+            self._w = 60.0
+
+        def measure_width(self):
+            return self._w
+
+        def forward(self, v):
+            self._w += float(v) * 400.0
+
+    env_w = GrowingWidthEnv()
+    res_w = DemoResult(success=False)
+    stage_approach_width(env_w, DemoConfig(stop_width_px=110.0), res_w)
+    checks.append(("width stop reached", res_w.width_stop_reached))
+    checks.append(("width stop did not overshoot", env_w._w >= 110.0 and env_w._w < 110.0 + 60))
 
     # 4c. square-up: with the robot 10 deg off perpendicular the stage must
     #     rotate until the desk edge is horizontal within tolerance
