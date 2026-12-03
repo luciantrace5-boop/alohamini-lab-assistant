@@ -67,6 +67,10 @@ class DemoConfig:
     max_total_s: float = MAX_TOTAL_S
     search_budget_s: float = 90.0   # S1
     settle_s: float = 0.5
+    # Distance range our range model can actually serve.  Targets outside it are
+    # recorded and skipped during the sweep (see stage_search).
+    min_target_m: float = 0.70
+    max_target_m: float = 2.00
 
 
 @dataclass
@@ -126,29 +130,46 @@ def bearing_from_bbox(bbox, image_w: int = IMAGE_W, fov_deg: float = FOV_DEG) ->
 # --------------------------------------------------------------------------
 
 def stage_search(env, cfg: DemoConfig, res: DemoResult) -> search_scan.Candidate | None:
-    """S1: step through headings, detect at each, stop on the first hit."""
+    """S1: step through headings, detect at each, accept the first USABLE hit.
+
+    "Usable" means the detected target is within the distance range our range
+    model can handle (`min_target_m`..`max_target_m`).  A detection outside that
+    range is recorded and the sweep continues -- this is the "if it is not the
+    right one, keep looking" requirement.  On 2026-12-02 a 3.3 m oscilloscope was
+    detected first and the old code burned all three attempts on it instead of
+    looking for the near one.
+    """
     t0 = env.now()
     angles = search_scan.build_scan_angles(cfg.step_deg, cfg.count)
-    state = {"last": 0.0}
-
-    def grab():
-        return env.grab()
-
-    def on_turn(target_deg):
-        # search_scan hands us cumulative headings; the chassis needs the delta.
-        delta = float(target_deg) - state["last"]
+    heading = 0.0
+    skipped: list[str] = []
+    for idx, target in enumerate(angles):
+        delta = float(target) - heading
         if abs(delta) > 0.5:
             env.turn_by(delta, settle_s=cfg.settle_s)
-            state["last"] = float(target_deg)
+            heading = float(target)
+        env.grab()
+        found, bbox, conf = env.detect_scope()
+        if not found or bbox is None:
+            continue
+        width = float(bbox[2]) - float(bbox[0])
+        dist = env.width_to_distance(width)
+        if dist is None or (cfg.min_target_m <= dist <= cfg.max_target_m):
+            res.log.append(StageLog(
+                "S1_search", env.now() - t0,
+                f"HIT heading={target:+.0f} deg dist={dist} conf={conf}"
+                + (f" skipped={skipped}" if skipped else "")))
+            return search_scan.Candidate(float(target), tuple(float(v) for v in bbox),
+                                         conf, idx, {"distance_m": dist})
+        # not usable: too far / too near for our range model -> keep sweeping
+        skipped.append(f"h{target:+.0f}:{dist:.2f}m" if dist is not None else f"h{target:+.0f}:?")
+        res.log.append(StageLog("S1_search", env.now() - t0,
+                                f"skip heading={target:+.0f} dist={dist} (超出 "
+                                f"{cfg.min_target_m}–{cfg.max_target_m} m)"))
 
-    result = search_scan.run_scan(angles, _EnvDetector(env), grab, on_turn=on_turn)
     res.log.append(StageLog("S1_search", env.now() - t0,
-                            f"found={result.found} swept={len(result.scanned_angles)}"))
-    if not result.found:
-        return None
-    if env.now() - t0 > cfg.search_budget_s:
-        res.log.append(StageLog("S1_search", env.now() - t0, "OVER BUDGET"))
-    return result.candidate
+                            f"NOT FOUND；skipped={skipped}"))
+    return None
 
 
 class _EnvDetector:
@@ -499,6 +520,25 @@ def mode_selftest(argv: list[str]) -> int:
     res3 = run_demo(env3, DemoConfig())
     checks.append(("starts inside stop radius -> no forward crash",
                    res3.final_distance_m is None or res3.final_distance_m >= 0.5))
+
+    # 4b. a far-away detection must be skipped and the near one used instead
+    #     (this is the 2026-12-02 finding: a 3.3 m scope was detected first)
+    env_far = SimEnv(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
+    _real_detect = env_far.detect_scope
+    _calls = {"n": 0}
+
+    def detect_with_far_first():
+        _calls["n"] += 1
+        if _calls["n"] == 1:
+            # 50 px wide box -> ~3.25 m, outside the 0.70-2.00 m window
+            return True, (300.0, 180.0, 350.0, 220.0), 0.9
+        return _real_detect()
+
+    env_far.detect_scope = detect_with_far_first
+    res_far = run_demo(env_far, DemoConfig())
+    checks.append(("far detection skipped, near target used", res_far.success))
+    checks.append(("far detection was actually skipped", any(
+        "skip" in s.detail for s in res_far.log)))
 
     # 5. retry path: an impossible confidence threshold must burn all attempts
     env4 = SimEnv(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
