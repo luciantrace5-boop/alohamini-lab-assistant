@@ -42,7 +42,7 @@ import search_scan
 DEFAULT_CAMERA = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
 DEFAULT_MODEL = Path(__file__).with_name("scope_range_model.json")
 LOOP_DT = 0.05  # 20 Hz control loop
-MAX_TRAVEL_M = 0.80      # SAFETY: never drive forward more than this in one approach
+MAX_TRAVEL_M = 3.50      # SAFETY: hard cap on forward travel in one approach
 MAX_BEARING_DEG = 20.0   # SAFETY: target drifting this far off-centre means stop
 WIDTH_DROP_RATIO = 0.85  # SAFETY: target must get bigger; a 15% drop means stop
 
@@ -149,21 +149,31 @@ class LiveEnv:
         if frame is None:
             return False, None, 0.0
         self.vlm_calls += 1
-        try:
-            import io
+        # The cloud VLM times out on roughly 1 in 5 calls; a single failure must
+        # not abort an attempt (two attempts were lost this way on 2026-12-03).
+        import io
 
-            from PIL import Image
+        from PIL import Image
 
-            import vlm_boxes
+        import vlm_boxes
 
-            vlm_boxes.load_env(Path.home() / ".config/alohamini/vision.env")
-            img = Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8)).convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=90)
-            out = vlm_boxes.call_vision(buf.getvalue())
-        except Exception as exc:
-            self.vlm_failures += 1
-            print(f"  [vlm] 失败: {type(exc).__name__}", flush=True)
+        vlm_boxes.load_env(Path.home() / ".config/alohamini/vision.env")
+        img = Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8)).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        jpeg = buf.getvalue()
+
+        out = None
+        for attempt in range(1, 3):
+            try:
+                out = vlm_boxes.call_vision(jpeg)
+                break
+            except Exception as exc:
+                print(f"  [vlm] 第 {attempt}/2 次失败: {type(exc).__name__}", flush=True)
+                if attempt == 2:
+                    self.vlm_failures += 1
+                    return False, None, 0.0
+        if out is None:
             return False, None, 0.0
         box = out.get("bbox") or out.get("bbox_2d") or out.get("box")
         conf = out.get("confidence")
@@ -207,9 +217,12 @@ class LiveEnv:
                 cx = (float(box[0]) + float(box[2])) / 2.0
                 f = (demo_sequence.IMAGE_W / 2.0) / math.tan(math.radians(demo_sequence.FOV_DEG / 2.0))
                 bearing = -math.degrees(math.atan((cx - demo_sequence.IMAGE_W / 2.0) / f))
+                self._last_bearing = bearing
                 if abs(bearing) > MAX_BEARING_DEG:
                     print(f"  [safety] 目标偏离 {bearing:+.0f} deg > {MAX_BEARING_DEG:.0f}，停止", flush=True)
                     return None
+            else:
+                self._last_bearing = None
             w = rec.get("w")
             if w is not None:
                 # SAFETY: while driving forward the target must grow.  A shrinking
@@ -232,6 +245,28 @@ class LiveEnv:
                     rec2 = self.tracker.update(self._last_frame)
                     return rec2.get("w") if rec2.get("found") else None
         return None
+
+    def drive_m(self, meters: float, settle_s: float = 0.6) -> float:
+        """Open-loop drive forward `meters` (0.08 m/s, ~1 cm per 30 cm accuracy).
+
+        Used by the coarse phase of a far approach, where per-frame distance
+        estimates are biased and we only need to get closer.
+        """
+        meters = float(meters)
+        if meters <= 0 or self._sock is None:
+            return 0.0
+        cmd = 0.08
+        duration = meters / cmd
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < duration:
+            self._sock.send_string(json.dumps({"x.vel": cmd, "y.vel": 0.0, "theta.vel": 0.0}))
+            self._travel_m += cmd * LOOP_DT
+            time.sleep(LOOP_DT)
+        for _ in range(20):
+            self._sock.send_string(json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}))
+            time.sleep(LOOP_DT)
+        time.sleep(settle_s)
+        return meters
 
     def _init_tracker(self) -> bool:
         bbox = getattr(self, "_last_bbox", None)
@@ -292,6 +327,10 @@ class LiveEnv:
     def travel_m(self) -> float:
         return self._travel_m
 
+    def last_bearing(self):
+        """Bearing of the most recently tracked box, or None."""
+        return getattr(self, "_last_bearing", None)
+
     def point(self, bearing_deg: float) -> None:
         # Arm pointing is out of the required scope (DECISIONS D17). The base is
         # already aligned by the align stage, so this is a placeholder hook.
@@ -331,6 +370,10 @@ def mode_run(argv: list[str]) -> int:
     ap.add_argument("--actual-dps", type=float, default=23.75)
     ap.add_argument("--record", type=Path, default=None)
     ap.add_argument("--json-out", type=Path, default=None)
+    ap.add_argument("--allow-far", action="store_true",
+                    help="允许远距离（>1.5 m）自主接近：先正对校正，再小步粗接近")
+    ap.add_argument("--square-tol", type=float, default=2.0,
+                    help="正对桌沿的容差（度）")
     args = ap.parse_args(argv)
 
     if not args.go:
@@ -342,7 +385,9 @@ def mode_run(argv: list[str]) -> int:
     env = LiveEnv(camera=args.camera, cmd_dps=args.cmd_dps, actual_dps=args.actual_dps,
                   go=args.go, record_dir=args.record, model=model)
     cfg = demo_sequence.DemoConfig(stop_at_m=args.stop_at, step_deg=args.step_deg,
-                                   count=args.count)
+                                   count=args.count,
+                                   allow_far_approach=bool(args.allow_far),
+                                   square_tol_deg=args.square_tol)
     try:
         res = demo_sequence.run_demo(env, cfg)
     finally:

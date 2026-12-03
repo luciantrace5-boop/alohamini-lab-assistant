@@ -61,7 +61,10 @@ class DemoConfig:
     stop_at_m: float = 0.60
     slow_at_m: float = 1.20
     cruise_mps: float = MAX_FORWARD_MPS
-    align_tol_deg: float = 10.0     # S2: target within +-10 deg of centre
+    align_tol_deg: float = 3.0      # S2: much tighter than 10 deg -- the arms stick
+                                    # out sideways, so at a 30 deg heading error the
+                                    # arm hits the desk before the chest does
+                                    # (real contact, 2026-12-03)
     confirm_min_conf: float = 0.70  # S4
     max_attempts: int = 3           # S6
     max_total_s: float = MAX_TOTAL_S
@@ -70,7 +73,34 @@ class DemoConfig:
     # Distance range our range model can actually serve.  Targets outside it are
     # recorded and skipped during the sweep (see stage_search).
     min_target_m: float = 0.70
-    max_target_m: float = 2.00
+    max_target_m: float = 5.00
+    # Coarse-to-fine approach: at long range the VLM box under-covers the object
+    # (measured 38 px at 3.0 m vs 54 px expected -> distance read 4.3 m instead of
+    # 3.0 m), so absolute distance is unreliable far away.  Drive in fixed chunks
+    # until we are close, then re-detect (accurate at <1.5 m) and do the fine
+    # approach with the validated guard.
+    coarse_threshold_m: float = 1.50
+    coarse_chunk_m: float = 0.25   # small steps: a big chunk overshoots when the
+                                   # far-range distance is biased (2026-12-03)
+    coarse_max_chunks: int = 10
+    # SAFETY (2026-12-03): autonomous far approach is OFF by default.  Two real
+    # arm/desk contacts happened because (a) far distance is over-estimated ~1.4x
+    # and (b) the coarse loop kept driving when the tracker lost the target.
+    # Enable only with a clear aisle and a spotter.
+    allow_far_approach: bool = False
+    # Hard cap for autonomous approach when far approach is disabled.
+    max_auto_approach_start_m: float = 2.00
+    # Square-up: rotate until the desk edge is horizontal within this tolerance.
+    square_tol_deg: float = 2.0
+    square_probe_deg: float = 4.0
+    # Visual servoing during the coarse phase: re-centre the target before each
+    # small forward step.
+    servo_tol_deg: float = 3.0
+    # After squaring up to the desk, the scope may legitimately sit a few degrees
+    # off-centre (it is not always centred on the desk), so use a wider window.
+    post_square_bearing_deg: float = 15.0
+    # Never drive if the desk-edge tilt is still worse than this (degrees).
+    max_drive_tilt_deg: float = 8.0
 
 
 @dataclass
@@ -185,6 +215,126 @@ class _EnvDetector:
         return search_scan.Detection(True, bbox=bbox, conf=conf)
 
 
+def stage_coarse_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None:
+    """Visual-servo the last several metres: each small step first re-centres the
+    target, then drives a short distance.
+
+    Why servoing instead of fixed chunks: on 2026-12-03 the robot drove 2.5 m on
+    a fixed heading while the desk was ~30 deg off, and the right arm hit the desk.
+    Re-centring every step keeps the approach aimed at the target instead of at
+    whatever the initial heading pointed to.
+
+    At long range the width-based distance is biased (~1.4x over-estimate at 3 m
+    because the VLM box under-covers the object), so the absolute number is only
+    used to decide "keep going", never for the final stop.
+    """
+    t0 = env.now()
+    dist = None
+    steps = 0
+    misses = 0
+    for _ in range(cfg.coarse_max_chunks):
+        width = env.measure_width()
+        if width is None:
+            misses += 1
+            if misses >= 2:
+                res.log.append(StageLog("S2_coarse", env.now() - t0,
+                                        "跟踪丢失，停止粗接近"))
+                break
+            continue
+        misses = 0
+        dist = env.width_to_distance(width)
+        if dist is not None and dist <= cfg.coarse_threshold_m:
+            break
+        # re-centre before each step (visual servoing)
+        bearing = None
+        if hasattr(env, "last_bearing"):
+            bearing = env.last_bearing()
+        if bearing is not None and abs(bearing) > cfg.servo_tol_deg:
+            env.turn_by(bearing, settle_s=cfg.settle_s)
+        drive = getattr(env, "drive_m", None)
+        if not callable(drive):
+            break
+        drive(cfg.coarse_chunk_m)
+        steps += 1
+    # Re-detect at close range: the box is accurate here, so re-run the VLM and
+    # restart the tracker from that box (otherwise the far-range box bias would
+    # make the fine approach overshoot).
+    found, bbox, _conf = env.detect_scope()
+    if found and bbox is not None:
+        try:
+            env.tracker = None          # force re-init from the fresh box
+        except Exception:
+            pass
+        w = float(bbox[2]) - float(bbox[0])
+        dist = env.width_to_distance(w)
+        res.log.append(StageLog("S2_coarse", env.now() - t0,
+                                f"steps={steps} re-detected dist={dist}"))
+    else:
+        res.log.append(StageLog("S2_coarse", env.now() - t0,
+                                f"steps={steps} re-detect FAILED"))
+    return dist
+
+
+def stage_square_up(env, cfg: DemoConfig, res: DemoResult) -> float | None:
+    """Rotate until the robot is perpendicular to the desk (desk edge horizontal).
+
+    Why: on 2026-12-03 a ~30 deg heading error made the RIGHT ARM hit the desk
+    before the chest, because the arms stick out sideways.  Centring the scope in
+    the image is not enough -- the scope can sit off-centre on the desk.
+
+    Both the sign and the gain are measured at runtime: nudge `probe_deg`, see how
+    much the tilt changed, then correct proportionally.  No ground truth needed.
+    """
+    t0 = env.now()
+    import desk_edge
+
+    def measure():
+        frame = env.grab()
+        if frame is None:
+            return None
+        tilt, _info = desk_edge.desk_edge_tilt(frame)
+        return tilt
+
+    tilt = measure()
+    if tilt is None:
+        res.log.append(StageLog("S2_square", env.now() - t0, "看不到桌沿，跳过正对校正"))
+        return None
+    if abs(tilt) <= cfg.square_tol_deg:
+        res.log.append(StageLog("S2_square", env.now() - t0, f"已正对（倾角 {tilt:+.1f}）"))
+        return tilt
+
+    # --- one probe to learn sign and gain ---------------------------------
+    probe = cfg.square_probe_deg
+    env.turn_by(probe, settle_s=cfg.settle_s)
+    t2 = measure()
+    gain = 1.0
+    sign = 1.0
+    if t2 is None:
+        sign = -1.0                       # cannot see it after +probe -> try the other way
+        env.turn_by(-probe, settle_s=cfg.settle_s)
+    elif abs(t2) < abs(tilt):
+        rate = (abs(tilt) - abs(t2)) / probe     # tilt degrees removed per turn degree
+        gain = 1.0 / rate if rate > 0.2 else 1.0
+        tilt = t2
+    else:
+        sign = -1.0
+        env.turn_by(-probe, settle_s=cfg.settle_s)   # undo the bad probe
+        tilt = measure()
+    res.log.append(StageLog("S2_square", env.now() - t0,
+                            f"试探 {probe:+.0f} deg -> 符号 {sign:+.0f} 增益 {gain:.2f}，倾角 {tilt}"))
+
+    # --- proportional corrections -----------------------------------------
+    for _ in range(3):
+        if tilt is None:
+            break
+        if abs(tilt) <= cfg.square_tol_deg:
+            break
+        env.turn_by(sign * tilt * gain, settle_s=cfg.settle_s)
+        tilt = measure()
+        res.log.append(StageLog("S2_square", env.now() - t0, f"修正后倾角 {tilt}"))
+    return tilt
+
+
 def stage_align(env, cfg: DemoConfig, bearing_deg: float, res: DemoResult) -> None:
     """S2 part 1: turn so the target sits inside the centre +-align_tol window."""
     t0 = env.now()
@@ -271,17 +421,18 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
         stage_align(env, cfg, bearing, res)
 
         # After aligning, measure again: the residual bearing is what we point at
-        # (and what proves the alignment worked).
+        # (and what proves the alignment worked).  If the VLM fails here we do NOT
+        # abort: `turn_by` has already re-anchored the tracker, so the approach
+        # can proceed on tracking alone (refusing here burned two attempts on
+        # 2026-12-03 because of a single VLM timeout).
         found2, bbox2, _conf2 = env.detect_scope()
-        residual = bearing_from_bbox(bbox2) if found2 else 0.0
-
-        # SAFETY: never drive forward unless the target is confirmed visible and
-        # centred.  Driving on a bad bearing is how the robot headed at the wrong
-        # table on 2026-12-02.
-        if not found2:
+        if not found2 or bbox2 is None:
             res.log.append(StageLog("S2_align", env.now() - t_start,
-                                    "对齐后看不到目标 -> 不前进"))
-            continue
+                                    "重识别失败，改用跟踪器继续（不放弃本轮）"))
+            bbox2 = None
+            residual = 0.0
+        else:
+            residual = bearing_from_bbox(bbox2)
         if abs(residual) > cfg.align_tol_deg:
             stage_align(env, cfg, residual, res)
             found3, bbox3, _conf3 = env.detect_scope()
@@ -298,14 +449,78 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
         # latched onto the wrong object -- e.g. something on the neighbouring
         # desk, which is how the robot collided on 2026-12-02.  In that case do
         # NOT move; retry instead.
+        d0 = None
         if bbox2 is not None:
-            width0 = float(bbox2[2]) - float(bbox2[0])
-            d0 = env.width_to_distance(width0)
-            if d0 is not None and not (cfg.stop_at_m + 0.10 <= d0 <= 2.00):
+            d0 = env.width_to_distance(float(bbox2[2]) - float(bbox2[0]))
+
+        # Far target: visual-servo closer in small steps (re-centring the target
+        # each step), then re-detect at close range.  DISABLED by default.
+        if d0 is not None and d0 > cfg.coarse_threshold_m:
+            if not cfg.allow_far_approach:
                 res.log.append(StageLog(
                     "S2_align", env.now() - t_start,
-                    f"目标距离 {d0:.2f} m 不合理（应在 {cfg.stop_at_m + 0.10:.2f}–2.00），不前进"))
+                    f"目标 {d0:.2f} m 超出自动接近范围，远距离接近已禁用，不前进"))
                 continue
+            d0 = stage_coarse_approach(env, cfg, res)
+            foundN, bboxN, _cN = env.detect_scope()
+            if not foundN or bboxN is None:
+                res.log.append(StageLog("S2_coarse", env.now() - t_start,
+                                        "粗接近后看不到目标，不前进"))
+                continue
+            residual = bearing_from_bbox(bboxN)
+            if abs(residual) > cfg.align_tol_deg:
+                stage_align(env, cfg, residual, res)
+                foundN, bboxN, _cN = env.detect_scope()
+                residual = bearing_from_bbox(bboxN) if foundN else 999.0
+            if not foundN or bboxN is None or abs(residual) > cfg.align_tol_deg:
+                res.log.append(StageLog("S2_coarse", env.now() - t_start,
+                                        f"粗接近后方位仍偏 {residual:+.1f}，不前进"))
+                continue
+            bbox2 = bboxN
+            d0 = env.width_to_distance(float(bboxN[2]) - float(bboxN[0]))
+
+        # Square up against the desk edge NOW (only meaningful at close range,
+        # where the desk edge dominates the lower image).  With the arms sticking
+        # out sideways, a few degrees of heading error becomes an arm strike.
+        tilt = stage_square_up(env, cfg, res)
+        # If squaring could not get us near-perpendicular, do NOT drive: an 8+ deg
+        # heading error is what put the right arm into a desk on 2026-12-03.
+        if tilt is not None and abs(tilt) > cfg.max_drive_tilt_deg:
+            res.log.append(StageLog("S2_square", env.now() - t_start,
+                                    f"倾角仍 {tilt:+.1f} > {cfg.max_drive_tilt_deg:.0f}，不前进"))
+            continue
+        foundS, bboxS, _confS = env.detect_scope()
+        if foundS and bboxS is not None:
+            bbox2 = bboxS
+            residual = bearing_from_bbox(bboxS)
+            d0 = env.width_to_distance(float(bboxS[2]) - float(bboxS[0]))
+        else:
+            # VLM failed again: fall back to the tracker.  Being square to the desk
+            # matters more than a fresh box; the tracker already followed us here.
+            w_t = env.measure_width()
+            d0 = env.width_to_distance(w_t)
+            residual = env.last_bearing() if hasattr(env, "last_bearing") else None
+            res.log.append(StageLog("S2_square", env.now() - t_start,
+                                    f"重识别失败，用跟踪器继续（dist={d0}）"))
+        # Being square to the desk wins over "scope perfectly centred": if the
+        # scope sits off-centre on the desk, squaring leaves a few degrees of
+        # bearing by definition, so allow a wider window here.
+        if residual is not None and abs(residual) > cfg.post_square_bearing_deg:
+            res.log.append(StageLog("S2_square", env.now() - t_start,
+                                    f"正对校正后方位偏 {residual:+.1f} > "
+                                    f"{cfg.post_square_bearing_deg:.0f}，不前进"))
+            continue
+        if d0 is None:
+            res.log.append(StageLog("S2_square", env.now() - t_start,
+                                    "既没有框也没有跟踪宽度，不前进"))
+            continue
+
+        upper = cfg.max_target_m if cfg.allow_far_approach else cfg.max_auto_approach_start_m
+        if d0 is not None and not (cfg.stop_at_m + 0.10 <= d0 <= upper):
+            res.log.append(StageLog(
+                "S2_align", env.now() - t_start,
+                f"目标距离 {d0:.2f} m 不合理（应在 {cfg.stop_at_m + 0.10:.2f}–{upper:.2f}），不前进"))
+            continue
 
         dist = stage_approach(env, cfg, res)
         res.final_distance_m = dist
@@ -316,8 +531,12 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
 
         stage_point(env, cfg, residual, res)
         res.final_bearing_deg = residual
+        # Success uses the post-square window: after squaring to the desk the
+        # scope legitimately sits a few degrees off-centre (it is not always
+        # centred on the desk).  Using align_tol here flagged a perfectly good
+        # approach as failed on 2026-12-03.
         res.success = (dist is not None and dist >= cfg.stop_at_m - 0.05
-                       and abs(residual) <= cfg.align_tol_deg)
+                       and (residual is None or abs(residual) <= cfg.post_square_bearing_deg))
         res.elapsed_s = env.now() - t_start
         res.log.append(StageLog("done", res.elapsed_s, f"success={res.success}"))
         return res
@@ -393,20 +612,30 @@ class SimEnv:
         return self.model["A_px_m"] / width_px - self.model["setback_m"]
 
     def grab(self):
-        """Synthetic frame: a bright rectangle where the target appears."""
-        frame = np.full((IMAGE_H, IMAGE_W), 90, dtype=np.float32)
-        w = self.measure_width()
-        if w is None:
-            return frame
+        """Render the scene so the desk edge tilts with the heading error.
+
+        When the robot faces the target, the desk is perpendicular and its edge
+        is horizontal (tilt 0).  This lets the rehearsal exercise the square-up
+        stage without hardware.
+        """
         b = self._target_bearing()
-        # Target to the robot's LEFT (b > 0) projects to the LEFT of the image
-        # (smaller x), so the sign is minus here.  Keep in sync with
-        # bearing_from_bbox(), which is the inverse.
-        cx = IMAGE_W / 2.0 - math.tan(math.radians(b)) / math.tan(math.radians(FOV_DEG / 2.0)) * (IMAGE_W / 2.0)
-        cx = float(np.clip(cx, 0, IMAGE_W - 1))
-        half = max(2, int(w / 2))
-        x0, x1 = int(max(0, cx - half)), int(min(IMAGE_W, cx + half))
-        frame[IMAGE_H // 2 - 30:IMAGE_H // 2 + 30, x0:x1] = 220
+        h, w = IMAGE_H, IMAGE_W
+        frame = np.full((h, w), 150, dtype=np.float32)
+        t = math.tan(math.radians(-b))          # edge slope for bearing error b
+        cx = w / 2.0
+        base = int(h * 0.62)
+        for x in range(w):
+            row = int(base + t * (x - cx))
+            row = max(0, min(h - 1, row))
+            frame[row:, x] = 60
+        # add a bright panel where the target is, so the frame is not featureless
+        wr = self.measure_width()
+        if wr is not None:
+            cx_t = IMAGE_W / 2.0 - math.tan(math.radians(b)) / math.tan(math.radians(FOV_DEG / 2.0)) * (IMAGE_W / 2.0)
+            cx_t = float(np.clip(cx_t, 0, IMAGE_W - 1))
+            half = max(2, int(wr / 2))
+            x0, x1 = int(max(0, cx_t - half)), int(min(IMAGE_W, cx_t + half))
+            frame[IMAGE_H // 2 - 30:IMAGE_H // 2 + 30, x0:x1] = 220
         return frame
 
     def detect_scope(self):
@@ -521,24 +750,52 @@ def mode_selftest(argv: list[str]) -> int:
     checks.append(("starts inside stop radius -> no forward crash",
                    res3.final_distance_m is None or res3.final_distance_m >= 0.5))
 
-    # 4b. a far-away detection must be skipped and the near one used instead
-    #     (this is the 2026-12-02 finding: a 3.3 m scope was detected first)
-    env_far = SimEnv(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
-    _real_detect = env_far.detect_scope
-    _calls = {"n": 0}
+    # 4b. a far-away detection must be handled by the coarse-to-fine path
+    #     (2026-12-02: a 3.3 m scope was detected first; with a single scope in the
+    #     room we must reach it, not skip it)
+    class FarUntilClose(SimEnv):
+        """Reports a far (under-covered) box until driven close enough."""
 
-    def detect_with_far_first():
-        _calls["n"] += 1
-        if _calls["n"] == 1:
-            # 50 px wide box -> ~3.25 m, outside the 0.70-2.00 m window
-            return True, (300.0, 180.0, 350.0, 220.0), 0.9
-        return _real_detect()
+        def __init__(self):
+            super().__init__(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
+            self.drives = 0
 
-    env_far.detect_scope = detect_with_far_first
-    res_far = run_demo(env_far, DemoConfig())
-    checks.append(("far detection skipped, near target used", res_far.success))
-    checks.append(("far detection was actually skipped", any(
-        "skip" in s.detail for s in res_far.log)))
+        def detect_scope(self):
+            if self.drives < 2:
+                return True, (300.0, 180.0, 350.0, 220.0), 0.9   # ~3.25 m
+            return super().detect_scope()
+
+        def measure_width(self):
+            if self.drives < 2:
+                return 50.0
+            return super().measure_width()
+
+        def drive_m(self, meters, settle_s=0.0):
+            self.drives += 1
+            return meters
+
+    env_far = FarUntilClose()
+    res_far = run_demo(env_far, DemoConfig(allow_far_approach=True))
+    checks.append(("far detection handled, still succeeds", res_far.success))
+    checks.append(("far detection went through coarse phase", any(
+        s.stage == "S2_coarse" for s in res_far.log)))
+
+    # 4c. square-up: with the robot 10 deg off perpendicular the stage must
+    #     rotate until the desk edge is horizontal within tolerance
+    env_sq = SimEnv(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
+    env_sq.heading = 80.0                         # target at 90 -> 10 deg off
+    _before = env_sq._target_bearing()
+    _res = DemoResult(success=False)
+    _tilt_after = stage_square_up(env_sq, DemoConfig(), _res)
+    checks.append((f"square-up started {_before:+.0f} deg off", 5 < abs(_before) < 25))
+    checks.append(("square-up reduced tilt to <= 2.5 deg",
+                   _tilt_after is not None and abs(_tilt_after) <= 2.5))
+
+    # 4d. far approach is OFF by default: a far target must NOT be driven at
+    env_far2 = FarUntilClose()
+    res_far2 = run_demo(env_far2, DemoConfig())
+    checks.append(("far approach disabled by default -> no driving", not res_far2.success))
+    checks.append(("far approach disabled -> zero chunks driven", env_far2.drives == 0))
 
     # 5. retry path: an impossible confidence threshold must burn all attempts
     env4 = SimEnv(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
