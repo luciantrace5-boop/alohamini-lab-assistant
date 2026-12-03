@@ -141,7 +141,7 @@ class ScopeTracker:
         self.template = _resize(_grad(patch), TEMPLATE_W, TEMPLATE_H)
         return True
 
-    def update(self, gray: np.ndarray) -> dict:
+    def update(self, gray: np.ndarray, scale_spread: float = 0.04) -> dict:
         if self.template is None and not self.init_template(gray):
             return self._fail("no_template")
 
@@ -150,7 +150,15 @@ class ScopeTracker:
         # Scale search stays close to the running ratio: 1.6x of approach spread
         # over ~250 frames is 0.2% per frame, so +-4% is generous.  Widening it
         # lets the match jump to a lookalike structure (measured).
-        ratios = [self.ratio * f for f in (0.96, 0.98, 1.00, 1.02, 1.04)]
+        #
+        # BUT: after a coarse drive step of 0.25 m the apparent scale jumps by
+        # 10-25%, far outside +-4%, so the tracker would declare "lost" and the
+        # caller would pay a 5-20 s VLM re-anchor (measured 2026-12-03: 86 s for
+        # 10 steps).  `scale_spread` lets the caller widen it for exactly one
+        # frame after such a step; a wider spread is still one extra NCC sweep.
+        spread = max(0.04, float(scale_spread))
+        ratios = [self.ratio * (1.0 - spread + 2.0 * spread * i / 4.0) for i in range(5)]
+        ratios = [r for r in ratios if r > 0.05]
 
         x0, y0, x1, y1 = self.box
         bw, bh = x1 - x0, y1 - y0

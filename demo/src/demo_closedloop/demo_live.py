@@ -67,6 +67,7 @@ class LiveEnv:
         self._last_bbox = None
         self._last_frame = None
         self._misses = 0
+        self._next_spread = 0.04   # widened for one frame after a coarse drive step
         self._travel_m = 0.0      # SAFETY: integrated forward distance this approach
         self._max_width = 0.0     # SAFETY: widest target seen (must keep growing)
         self._budget_warned = False
@@ -77,6 +78,8 @@ class LiveEnv:
         self._shot = 0
         self.vlm_calls = 0
         self.vlm_failures = 0
+        self.vlm_time_s = 0.0
+        self.reanchors = 0
 
         if self.go:
             self._open_zmq()
@@ -164,6 +167,7 @@ class LiveEnv:
         jpeg = buf.getvalue()
 
         out = None
+        _t_vlm = time.monotonic()
         for attempt in range(1, 3):
             try:
                 out = vlm_boxes.call_vision(jpeg)
@@ -172,7 +176,9 @@ class LiveEnv:
                 print(f"  [vlm] 第 {attempt}/2 次失败: {type(exc).__name__}", flush=True)
                 if attempt == 2:
                     self.vlm_failures += 1
+                    self.vlm_time_s += time.monotonic() - _t_vlm
                     return False, None, 0.0
+        self.vlm_time_s += time.monotonic() - _t_vlm
         if out is None:
             return False, None, 0.0
         box = out.get("bbox") or out.get("bbox_2d") or out.get("box")
@@ -206,7 +212,8 @@ class LiveEnv:
         if self.tracker is None:
             if not self._init_tracker():
                 return None
-        rec = self.tracker.update(frame)
+        rec = self.tracker.update(frame, scale_spread=self._next_spread)
+        self._next_spread = 0.04
         if rec.get("found"):
             self._misses = 0
             # SAFETY: the target must stay near the image centre; if the tracker
@@ -238,6 +245,7 @@ class LiveEnv:
         if self._misses >= 3:
             print(f"  [track] 连续丢失 {self._misses} 帧，用 VLM 重新锚定", flush=True)
             self._misses = 0
+            self.reanchors += 1
             found, _bbox, _conf = self.detect_scope()
             if found:
                 self.tracker = None
@@ -266,6 +274,10 @@ class LiveEnv:
             self._sock.send_string(json.dumps({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}))
             time.sleep(LOOP_DT)
         time.sleep(settle_s)
+        # The apparent scale just jumped (we moved `meters` closer): widen the
+        # scale search for the next tracker frame so it re-locks immediately
+        # instead of declaring "lost" and forcing a 5-20 s VLM re-anchor.
+        self._next_spread = 0.30
         return meters
 
     def _init_tracker(self) -> bool:
@@ -400,7 +412,9 @@ def mode_run(argv: list[str]) -> int:
     print(f"final_distance={res.final_distance_m} bearing={res.final_bearing_deg} conf={res.confirm_conf}")
     for s in res.log:
         print(f"  {s.t:6.2f}s  {s.stage:14s} {s.detail}")
-    print(f"VLM calls={env.vlm_calls} failures={env.vlm_failures}")
+    print(f"VLM calls={env.vlm_calls} failures={env.vlm_failures} "
+          f"vlm_time={env.vlm_time_s:.1f}s reanchors={env.reanchors} "
+          f"elapsed={res.elapsed_s:.1f}s")
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(res.as_dict(), ensure_ascii=False, indent=2),
