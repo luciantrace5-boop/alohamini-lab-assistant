@@ -200,3 +200,9 @@ scripts/_pi_set_login_password.sh
 /preflight*.json
 /predictions*.json
 /labels*.json
+
+# --- project exception (2026-12-03) ---
+# The upstream .gitignore ignores any logs/ directory.  demo/docs/logs/ holds the
+# project's field logs (the primary evidence), so re-include it explicitly.
+!demo/docs/logs/
+!demo/docs/logs/**
