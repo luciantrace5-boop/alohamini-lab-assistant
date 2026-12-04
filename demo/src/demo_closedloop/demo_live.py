@@ -87,6 +87,11 @@ class LiveEnv:
         self._next_spread = 0.04   # widened for one frame after a coarse drive step
         self._travel_m = 0.0      # SAFETY: integrated forward distance this approach
         self._max_width = 0.0     # SAFETY: widest target seen (must keep growing)
+        # Number of measurements since the tracker was (re)initialised.  The first
+        # few are a transient: the tracker starts from the VLM's box and settles
+        # onto its own template, which measured as a 192->86 px "drop" and tripped
+        # the growth gate (2026-12-04 PM).
+        self._meas_since_init = 0
         self._budget_warned = False
         self._sock = None
         self._ctx = None
@@ -245,26 +250,43 @@ class LiveEnv:
         jpeg = buf.getvalue()
 
         out = None
+        px = None
         _t_vlm = time.monotonic()
-        attempts = 1 if fast else 2
+        # fast (search sweep): short timeout, but still ONE retry -- without the
+        # retry a single slow answer skipped that whole direction and the robot
+        # completed a full circle without ever seeing the target (2026-12-04 PM).
+        # 12 s x 2 keeps a heading under ~25 s instead of the old 50 s.
+        attempts = 2
         timeout_s = 12.0 if fast else None          # None -> VISION_API_TIMEOUT (25 s)
         for attempt in range(1, attempts + 1):
             try:
                 out = vlm_boxes.call_vision(jpeg, timeout_s=timeout_s)
-                break
             except Exception as exc:
                 print(f"  [vlm] 第 {attempt}/{attempts} 次失败: {type(exc).__name__}", flush=True)
                 if attempt == attempts:
                     self.vlm_failures += 1
                     self.vlm_time_s += time.monotonic() - _t_vlm
                     return False, None, 0.0
+                continue
+            box = out.get("bbox") or out.get("bbox_2d") or out.get("box")
+            px = live_approach.vlm_norm_to_px(box, demo_sequence.IMAGE_W, demo_sequence.IMAGE_H)
+            # "found: true" with no usable box is a wasted answer, not a detection.
+            # It was silently skipping the CORRECT heading on 2026-12-04 PM (the
+            # robot then rotated past the real instrument and locked onto another
+            # one), so treat it as a retryable failure.
+            if bool(out.get("found")) and px is None:
+                print(f"  [vlm] 第 {attempt}/{attempts} 次：found=true 但无可用框，重试", flush=True)
+                if attempt == attempts:
+                    self.vlm_failures += 1
+                    self.vlm_time_s += time.monotonic() - _t_vlm
+                    return False, None, 0.0
+                continue
+            break
         self.vlm_time_s += time.monotonic() - _t_vlm
         if out is None:
             return False, None, 0.0
-        box = out.get("bbox") or out.get("bbox_2d") or out.get("box")
         conf = out.get("confidence")
         found = bool(out.get("found"))
-        px = live_approach.vlm_norm_to_px(box, demo_sequence.IMAGE_W, demo_sequence.IMAGE_H)
         if px is not None:
             # bbox from the VLM can be present even when "found" is false
             # (observed 2026-12-01); treat a box as an admission it saw it.
@@ -325,7 +347,10 @@ class LiveEnv:
                 # because a turn legitimately changes the apparent width: the gate
                 # fired at width 69->57 px mid-coarse on 2026-12-04 and aborted a
                 # run that was on target.
-                if check_growth and self._max_width > 0 and w < self._max_width * WIDTH_DROP_RATIO:
+                self._meas_since_init += 1
+                if (check_growth and self._meas_since_init > 3
+                        and self._max_width > 0
+                        and w < self._max_width * WIDTH_DROP_RATIO):
                     print(f"  [safety] 目标宽度从 {self._max_width:.0f}px 掉到 {w:.0f}px，停止", flush=True)
                     return None
                 self._max_width = max(self._max_width, float(w))
@@ -388,6 +413,9 @@ class LiveEnv:
         if not self.tracker.init_template(tpl_frame):
             self.tracker = None
             return False
+        # fresh tracker -> the growth gate must let it settle first
+        self._meas_since_init = 0
+        self._max_width = 0.0
         return True
 
     def width_to_distance(self, width_px):
