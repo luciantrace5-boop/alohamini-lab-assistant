@@ -303,8 +303,19 @@ def stage_coarse_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None
         drive(cfg.coarse_chunk_m)
         steps += 1
     # Re-detect at close range: the box is accurate here, so re-run the VLM and
-    # restart the tracker from that box (otherwise the far-range box bias would
-    # make the fine approach overshoot).
+    # restart the tracker from that box.  BUT every VLM call is a 10-25 s stall
+    # that a human reads as "the robot froze" (measured 2026-12-04 PM: 104 s of
+    # square-up, mostly one re-anchor).  Prefer the tracker, which has been
+    # following the target all along; only fall back to the VLM if it has no
+    # measurement.
+    w_t = env.measure_width(check_growth=False)
+    if w_t is not None:
+        dist = env.width_to_distance(w_t)
+        res.log.append(StageLog("S2_coarse", env.now() - t0,
+                                f"steps={steps} 用跟踪器重测 dist≈{dist}（省一次 VLM）"))
+        print(f"  [coarse] 用跟踪器重测 dist≈{dist}（省一次 VLM）", flush=True)
+        return dist
+
     found, bbox, _conf = env.detect_scope()
     if found and bbox is not None:
         try:

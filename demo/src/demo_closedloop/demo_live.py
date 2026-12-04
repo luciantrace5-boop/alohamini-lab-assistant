@@ -337,7 +337,7 @@ class LiveEnv:
         return None
 
     def drive_m(self, meters: float, settle_s: float = 0.6) -> float:
-        """Open-loop drive forward `meters` (0.08 m/s, ~1 cm per 30 cm accuracy).
+        """Open-loop drive forward `meters` (0.12 m/s, ~1 cm per 30 cm accuracy).
 
         Used by the coarse phase of a far approach, where per-frame distance
         estimates are biased and we only need to get closer.
@@ -345,7 +345,7 @@ class LiveEnv:
         meters = float(meters)
         if meters <= 0 or self._sock is None:
             return 0.0
-        cmd = 0.08
+        cmd = 0.12
         duration = meters / cmd
         t0 = time.monotonic()
         while time.monotonic() - t0 < duration:
