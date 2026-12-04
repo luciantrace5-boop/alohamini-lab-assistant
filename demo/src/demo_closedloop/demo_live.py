@@ -43,6 +43,7 @@ DEFAULT_CAMERA = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
 DEFAULT_MODEL = Path(__file__).with_name("scope_range_model.json")
 LOOP_DT = 0.05  # 20 Hz control loop
 MAX_TRAVEL_M = 4.00      # SAFETY: hard cap on forward travel in one approach
+TRACKER_MIN_CONF = 0.20  # gradient-NCC confidence floor; see _init_tracker note
 MAX_BEARING_DEG = 20.0   # SAFETY: target drifting this far off-centre means stop
 WIDTH_DROP_RATIO = 0.65  # SAFETY: a 35% drop means we are following the wrong thing.
                          # 0.85 was too tight: fixed-template NCC jitter of ~18%
@@ -355,7 +356,13 @@ class LiveEnv:
             return False
         import scope_tracker
 
-        self.tracker = scope_tracker.ScopeTracker(tuple(float(v) for v in bbox))
+        # min_conf 0.45 (the tracker default) is far too strict for real scenes:
+        # gradient-NCC scores here are 0.3-0.5, so the tracker declared "lost" at
+        # width 117 px and every later step needed a 5-20 s VLM re-anchor.
+        # Replaying recorded frames (2026-12-04) showed 0.20 keeps the box on the
+        # instrument all the way to 222 px -- verified visually.
+        self.tracker = scope_tracker.ScopeTracker(
+            tuple(float(v) for v in bbox), min_conf=TRACKER_MIN_CONF)
         if not self.tracker.init_template(tpl_frame):
             self.tracker = None
             return False
