@@ -212,16 +212,23 @@ class LiveEnv:
     def _focal_px(self):
         return (demo_sequence.IMAGE_W / 2.0) / math.tan(math.radians(demo_sequence.FOV_DEG / 2.0))
 
-    def detect_scope(self):
-        """Find the instrument.  Dispatches to the configured detector."""
+    def detect_scope(self, fast: bool = False):
+        """Find the instrument.  Dispatches to the configured detector.
+
+        `fast=True` is for the search sweep: one attempt with a short timeout.
+        A slow cloud call there is just "no answer in this direction", and
+        retrying doubles a pause that a viewer reads as the robot being frozen
+        (measured 2026-12-04 PM: 63-97 s per heading with retries).  The final
+        confirmation keeps the patient path.
+        """
         frame = self.grab()
         if frame is None:
             return False, None, 0.0
         if self.detector == "template":
             return self._detect_scope_template(frame)
-        return self._detect_scope_vlm(frame)
+        return self._detect_scope_vlm(frame, fast=fast)
 
-    def _detect_scope_vlm(self, frame):
+    def _detect_scope_vlm(self, frame, fast: bool = False):
         self.vlm_calls += 1
         # The cloud VLM times out on roughly 1 in 5 calls; a single failure must
         # not abort an attempt (two attempts were lost this way on 2026-12-03).
@@ -239,13 +246,15 @@ class LiveEnv:
 
         out = None
         _t_vlm = time.monotonic()
-        for attempt in range(1, 3):
+        attempts = 1 if fast else 2
+        timeout_s = 12.0 if fast else None          # None -> VISION_API_TIMEOUT (25 s)
+        for attempt in range(1, attempts + 1):
             try:
-                out = vlm_boxes.call_vision(jpeg)
+                out = vlm_boxes.call_vision(jpeg, timeout_s=timeout_s)
                 break
             except Exception as exc:
-                print(f"  [vlm] 第 {attempt}/2 次失败: {type(exc).__name__}", flush=True)
-                if attempt == 2:
+                print(f"  [vlm] 第 {attempt}/{attempts} 次失败: {type(exc).__name__}", flush=True)
+                if attempt == attempts:
                     self.vlm_failures += 1
                     self.vlm_time_s += time.monotonic() - _t_vlm
                     return False, None, 0.0

@@ -189,7 +189,7 @@ def stage_search(env, cfg: DemoConfig, res: DemoResult) -> search_scan.Candidate
         for attempt in range(1, 4):
             env.grab()
             _t0 = env.now()
-            found, bbox, conf = env.detect_scope()
+            found, bbox, conf = env.detect_scope(fast=True)
             print(f"  [detect {attempt}/3] {env.now() - _t0:.1f}s found={found}", flush=True)
             if found and bbox is not None:
                 width = float(bbox[2]) - float(bbox[0])
@@ -215,7 +215,7 @@ def stage_search(env, cfg: DemoConfig, res: DemoResult) -> search_scan.Candidate
             print(f"  [search {idx + 1}/{len(angles)}] 当前 {target:+.0f}° ...", flush=True)
         env.grab()
         _t0 = env.now()
-        found, bbox, conf = env.detect_scope()
+        found, bbox, conf = env.detect_scope(fast=True)
         print(f"  [search {idx + 1}/{len(angles)}] 识别完成 {env.now() - _t0:.1f}s "
               f"found={found}", flush=True)
         if not found or bbox is None:
@@ -792,7 +792,7 @@ class SimEnv:
             frame[IMAGE_H // 2 - 30:IMAGE_H // 2 + 30, x0:x1] = 220
         return frame
 
-    def detect_scope(self):
+    def detect_scope(self, fast: bool = False):
         """Geometric detection: visible within the FOV, confidence from distance."""
         b = self._target_bearing()
         if abs(b) > FOV_DEG / 2.0:
@@ -914,7 +914,7 @@ def mode_selftest(argv: list[str]) -> int:
             super().__init__(target_bearing_deg=90.0, target_dist_m=1.20, model=model)
             self.drives = 0
 
-        def detect_scope(self):
+        def detect_scope(self, fast: bool = False):
             if self.drives < 2:
                 return True, (300.0, 180.0, 350.0, 220.0), 0.9   # ~3.25 m
             return super().detect_scope()
