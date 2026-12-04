@@ -105,6 +105,9 @@ class DemoConfig:
     # width reaches this many pixels.  Calibrate it by standing at the desired
     # standoff and measuring once.  This is more robust than the A/s distance model.
     stop_width_px: float = 0.0
+    # Do not rotate while searching: detect in the current direction only.
+    # Removes the "turned and locked onto another instrument" failure mode.
+    no_search: bool = False
     min_speed_mps: float = 0.04
 
 
@@ -167,16 +170,35 @@ def bearing_from_bbox(bbox, image_w: int = IMAGE_W, fov_deg: float = FOV_DEG) ->
 # --------------------------------------------------------------------------
 
 def stage_search(env, cfg: DemoConfig, res: DemoResult) -> search_scan.Candidate | None:
-    """S1: step through headings, detect at each, accept the first USABLE hit.
+    """S1: find a usable hit.
 
-    "Usable" means the detected target is within the distance range our range
-    model can handle (`min_target_m`..`max_target_m`).  A detection outside that
-    range is recorded and the sweep continues -- this is the "if it is not the
-    right one, keep looking" requirement.  On 2026-12-02 a 3.3 m oscilloscope was
-    detected first and the old code burned all three attempts on it instead of
-    looking for the near one.
+    Two modes:
+
+    * ``no_search`` (default for the demo): look ONCE in the current direction,
+      retrying detection up to 3 times, and never rotate.  This exists because
+      the sweep is how the robot found the WRONG instrument on 2026-12-04: after
+      a failed detection it turned and locked onto another device.  If the
+      operator guarantees the instrument is in view, the sweep only adds risk.
+    * sweep (``no_search=False``): the original N-heading scan.
     """
     t0 = env.now()
+    if cfg.no_search:
+        for attempt in range(1, 4):
+            env.grab()
+            _t0 = env.now()
+            found, bbox, conf = env.detect_scope()
+            print(f"  [detect {attempt}/3] {env.now() - _t0:.1f}s found={found}", flush=True)
+            if found and bbox is not None:
+                width = float(bbox[2]) - float(bbox[0])
+                dist = env.width_to_distance(width)
+                res.log.append(StageLog("S1_search", env.now() - t0,
+                                        f"HIT(no-search) dist={dist} conf={conf}"))
+                return search_scan.Candidate(0.0, tuple(float(v) for v in bbox),
+                                             conf, 0, {"distance_m": dist})
+        res.log.append(StageLog("S1_search", env.now() - t0,
+                                "no_search：3 次检测都没找到，不转向"))
+        return None
+
     angles = search_scan.build_scan_angles(cfg.step_deg, cfg.count)
     heading = 0.0
     skipped: list[str] = []
@@ -415,6 +437,18 @@ def stage_approach_width(env, cfg: DemoConfig, res: DemoResult) -> float | None:
                 if reanchors < 2:
                     foundN, bboxN, _cN = env.detect_scope()
                     if foundN and bboxN is not None:
+                        # The fresh box may be LARGER than the tracked one (the VLM
+                        # sometimes includes the chassis).  Without rescaling, the
+                        # width jumps and the robot stops short -- measured 2026-12-04:
+                        # width 117 -> 307 (threshold 243), stopped at 0.38 m
+                        # instead of 0.60 m.  Keep the same physical standoff by
+                        # scaling the threshold with the box change.
+                        new_w = float(bboxN[2]) - float(bboxN[0])
+                        if last_w and last_w > 1.0 and 0.4 < (new_w / last_w) < 2.5:
+                            k = new_w / last_w
+                            W *= k
+                            print(f"  [approach] 重锚框 {last_w:.0f}->{new_w:.0f}px，"
+                                  f"阈值按 {k:.2f} 重标为 {W:.0f}", flush=True)
                         try:
                             env.tracker = None
                         except Exception:

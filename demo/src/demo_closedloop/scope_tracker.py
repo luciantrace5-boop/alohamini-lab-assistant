@@ -76,8 +76,15 @@ def _ncc_map(win: np.ndarray, tpl: np.ndarray) -> np.ndarray:
     s2 = box(ii2)
     var = np.maximum(s2 - s1 * s1 / n, 0.0)
     denom = np.sqrt(var) * t_norm
+    # A near-flat window has a tiny denominator, and float32 FFT noise in the
+    # numerator then produces "correlations" far above 1 (measured: 33.4 on
+    # featureless background).  Require the window to have real structure
+    # (std >= 2 grey levels) and clamp the result to the mathematical range.
+    min_var = n * 4.0
+    valid = (var > min_var) & (denom > 1e-6)
     with np.errstate(divide="ignore", invalid="ignore"):
-        ncc = np.where(denom > 1e-6, corr / denom, 0.0)
+        ncc = np.where(valid, corr / denom, 0.0)
+    ncc = np.clip(ncc, -1.0, 1.0)
     return ncc.astype(np.float32)
 
 

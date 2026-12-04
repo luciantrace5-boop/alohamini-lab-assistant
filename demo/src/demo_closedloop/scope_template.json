@@ -1,0 +1,20 @@
+{
+  "name": "scope_template",
+  "source_frame": "data\\field_frames\\rec-v9\\shot_005.jpg",
+  "source_box": [
+    278.0,
+    128.0,
+    372.0,
+    228.0
+  ],
+  "ref_w": 94.0,
+  "ref_h": 100.0,
+  "A": 164.07025787965617,
+  "s": 0.07518624641833814,
+  "calibration": {
+    "w1": 243.0,
+    "d1": 0.6,
+    "w2": 68.5,
+    "d2": 2.32
+  }
+}

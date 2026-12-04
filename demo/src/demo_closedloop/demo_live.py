@@ -55,12 +55,20 @@ class LiveEnv:
     def __init__(self, camera: str = DEFAULT_CAMERA, addr: str = "tcp://127.0.0.1:5555",
                  cmd_dps: float = 30.0, actual_dps: float = 23.75,
                  go: bool = False, record_dir: Path | None = None,
-                 model: dict | None = None) -> None:
+                 model: dict | None = None, detector: str = "vlm",
+                 template_path: Path | None = None) -> None:
         self.go = bool(go)
         self.record_dir = Path(record_dir) if record_dir else None
         if self.record_dir:
             self.record_dir.mkdir(parents=True, exist_ok=True)
         self.model = model or json.loads(DEFAULT_MODEL.read_text(encoding="utf-8"))
+        # "template" = local specific-object matcher (fast, no false positives on
+        # other instruments); "vlm" = the cloud service (slow, ambiguous).
+        self.detector = detector
+        self._scope_tpl = None
+        self._template_path = (Path(template_path) if template_path
+                               else Path(__file__).with_name("scope_template.png"))
+        self._template_meta = None
 
         self.cam = live_scan.CameraFrames(camera)
         self.yaw = live_scan.YawController(addr, cmd_dps=cmd_dps,
@@ -149,10 +157,64 @@ class LiveEnv:
                 pass
         return frame
 
+    def _load_scope_template(self):
+        """Load the specific-instrument template + its range fit (once)."""
+        if self._scope_tpl is not None:
+            return self._scope_tpl
+        import scope_finder
+        from scope_tracker import load_gray
+
+        png = self._template_path
+        meta_path = png.with_suffix(".json")
+        if not png.exists() or not meta_path.exists():
+            print(f"  [tpl] 模板缺失：{png}", flush=True)
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tpl = scope_finder.Template(load_gray(png), self._template_meta_box(meta))
+        self._scope_tpl = tpl
+        self._template_meta = meta
+        return tpl
+
+    @staticmethod
+    def _template_meta_box(meta: dict):
+        # the saved PNG is already the cropped patch, so its box is the full image
+        h, w = meta["ref_h"], meta["ref_w"]
+        return (0.0, 0.0, float(w), float(h))
+
+    def _detect_scope_template(self, frame):
+        """Local specific-object detection: fast and no false positives on other
+        instruments (the exact failure mode of the cloud VLM on 2026-12-04)."""
+        import scope_finder
+        from scope_tracker import _grad
+
+        tpl = self._load_scope_template()
+        if tpl is None:
+            return False, None, 0.0
+        t0 = time.monotonic()
+        cands = scope_finder.find(_grad(frame.astype(np.float32)), tpl,
+                                  scales=scope_finder.default_scales(2.6, 13, 0.30),
+                                  min_score=0.38)
+        self.vlm_time_s += time.monotonic() - t0
+        if not cands:
+            return False, None, 0.0
+        c = cands[0]
+        self._last_bearing = -math.degrees(math.atan(
+            (c["cx"] - demo_sequence.IMAGE_W / 2.0) / self._focal_px()))
+        return True, tuple(c["box"]), float(c["score"])
+
+    def _focal_px(self):
+        return (demo_sequence.IMAGE_W / 2.0) / math.tan(math.radians(demo_sequence.FOV_DEG / 2.0))
+
     def detect_scope(self):
+        """Find the instrument.  Dispatches to the configured detector."""
         frame = self.grab()
         if frame is None:
             return False, None, 0.0
+        if self.detector == "template":
+            return self._detect_scope_template(frame)
+        return self._detect_scope_vlm(frame)
+
+    def _detect_scope_vlm(self, frame):
         self.vlm_calls += 1
         # The cloud VLM times out on roughly 1 in 5 calls; a single failure must
         # not abort an attempt (two attempts were lost this way on 2026-12-03).
@@ -394,6 +456,10 @@ def mode_run(argv: list[str]) -> int:
                     help="正对桌沿的容差（度）")
     ap.add_argument("--stop-width", type=float, default=0.0,
                     help="宽度阈值停车（像素）；>0 时用它代替米制距离（D19）")
+    ap.add_argument("--no-search", action="store_true",
+                    help="不转向搜索：只在当前方向检测（最多重试3次）")
+    ap.add_argument("--detector", default="vlm", choices=["vlm", "template"],
+                    help="检测后端：vlm=云端；template=本地目标模板")
     args = ap.parse_args(argv)
 
     if not args.go:
@@ -403,12 +469,14 @@ def mode_run(argv: list[str]) -> int:
 
     model = json.loads(DEFAULT_MODEL.read_text(encoding="utf-8"))
     env = LiveEnv(camera=args.camera, cmd_dps=args.cmd_dps, actual_dps=args.actual_dps,
-                  go=args.go, record_dir=args.record, model=model)
+                  go=args.go, record_dir=args.record, model=model,
+                  detector=args.detector)
     cfg = demo_sequence.DemoConfig(stop_at_m=args.stop_at, step_deg=args.step_deg,
                                    count=args.count,
                                    allow_far_approach=bool(args.allow_far),
                                    square_tol_deg=args.square_tol,
-                                   stop_width_px=float(args.stop_width))
+                                   stop_width_px=float(args.stop_width),
+                                   no_search=bool(args.no_search))
     try:
         res = demo_sequence.run_demo(env, cfg)
     finally:
