@@ -437,36 +437,15 @@ def stage_approach_width(env, cfg: DemoConfig, res: DemoResult) -> float | None:
         if w is None:
             misses += 1
             if misses >= 3:
-                # Before giving up, re-acquire once from a fresh VLM detection.
-                # Without this the run stops short whenever the template degrades
-                # near the target (2026-12-04: stopped at 1.28 m, 48% of W_stop).
-                if reanchors < 2:
-                    foundN, bboxN, _cN = env.detect_scope()
-                    if foundN and bboxN is not None:
-                        # The fresh box may be LARGER than the tracked one (the VLM
-                        # sometimes includes the chassis).  Without rescaling, the
-                        # width jumps and the robot stops short -- measured 2026-12-04:
-                        # width 117 -> 307 (threshold 243), stopped at 0.38 m
-                        # instead of 0.60 m.  Keep the same physical standoff by
-                        # scaling the threshold with the box change.
-                        new_w = float(bboxN[2]) - float(bboxN[0])
-                        if last_w and last_w > 1.0 and 0.4 < (new_w / last_w) < 2.5:
-                            k = new_w / last_w
-                            W *= k
-                            print(f"  [approach] 重锚框 {last_w:.0f}->{new_w:.0f}px，"
-                                  f"阈值按 {k:.2f} 重标为 {W:.0f}", flush=True)
-                        try:
-                            env.tracker = None
-                        except Exception:
-                            pass
-                        reanchors += 1
-                        misses = 0
-                        res.log.append(StageLog("S2_approach", env.now() - t0,
-                                                f"重锚定第 {reanchors} 次，继续接近"))
-                        print(f"  [approach] 重锚定第 {reanchors} 次，继续", flush=True)
-                        continue
+                # SAFETY (2026-12-04 PM): do NOT re-anchor here.  Re-initialising
+                # the tracker mid-approach resets the width to a new scale, the
+                # controller then believes the target is far and drives at cruise
+                # -- measured: the robot charged forward and a human had to shove
+                # it sideways to avoid hitting a table.  Losing the track now means
+                # STOP, even though it may end the run short.
                 res.log.append(StageLog("S2_approach", env.now() - t0,
-                                        "跟踪丢失，停止"))
+                                        "跟踪丢失，停止（不再重锚定）"))
+                print("  [safety] 跟踪丢失 -> 停车（不重锚定）", flush=True)
                 break
             env.tick()
             continue

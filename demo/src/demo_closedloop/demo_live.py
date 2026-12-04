@@ -42,8 +42,13 @@ import search_scan
 DEFAULT_CAMERA = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
 DEFAULT_MODEL = Path(__file__).with_name("scope_range_model.json")
 LOOP_DT = 0.05  # 20 Hz control loop
-MAX_TRAVEL_M = 4.00      # SAFETY: hard cap on forward travel in one approach
+MAX_TRAVEL_M = 2.50      # SAFETY: hard cap on forward travel in ONE run.  A 2.5 m
+                         # start needs ~1.9 m; the old 4.0 m allowed the robot to
+                         # keep going 2.5 m on a drifting track (2026-12-04 PM).
 TRACKER_MIN_CONF = 0.20  # gradient-NCC confidence floor; see _init_tracker note
+SMALL_TARGET_PX = 55.0   # below this width a low-confidence match is not trusted
+SMALL_TARGET_CONF = 0.35 # (at 3.6 m the target is ~45 px and 0.20 let the tracker
+                         #  drift onto the background instead of reporting loss)
 MAX_BEARING_DEG = 20.0   # SAFETY: target drifting this far off-centre means stop
 WIDTH_DROP_RATIO = 0.75  # SAFETY: a 25% width drop means we are following the wrong
                          # thing.  Tuned between two real failures: 0.85 false-stopped
@@ -298,6 +303,13 @@ class LiveEnv:
                 self._last_bearing = None
             w = rec.get("w")
             if w is not None:
+                # Small + low-confidence = do NOT trust it.  The relaxed min_conf
+                # (0.20) is only safe once the target is big enough to be
+                # unambiguous; at 3.6 m it made the tracker drift silently.
+                conf = float(rec.get("conf") or 0.0)
+                if float(w) < SMALL_TARGET_PX and conf < SMALL_TARGET_CONF:
+                    print(f"  [safety] 小目标({w:.0f}px)且置信度低({conf:.2f})，判为不可信", flush=True)
+                    return None
                 # SAFETY: while driving straight forward the target must grow.  A
                 # shrinking box means we are following the wrong thing (or moving
                 # away).  This is disabled while servoing (turning + driving),

@@ -68,7 +68,13 @@ def call_vision(jpeg: bytes) -> dict:
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=float(os.environ.get("VISION_API_TIMEOUT", "120"))) as resp:
+    # 120 s (the old default) is far too patient: successful calls return in
+    # 3-25 s, so a slow request just parks the robot for two minutes and the
+    # search appears frozen (measured 2026-12-04 PM: 10-20 s per heading, one
+    # wait over 100 s).  Fail fast and let the caller retry instead.
+    # Override with VISION_API_TIMEOUT if the service is having a bad day.
+    timeout_s = float(os.environ.get("VISION_API_TIMEOUT", "25"))
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     text = body["choices"][0]["message"]["content"]
     # The endpoint is not schema-stable: it returns {"bbox":..}, {"bbox_2d":..},
