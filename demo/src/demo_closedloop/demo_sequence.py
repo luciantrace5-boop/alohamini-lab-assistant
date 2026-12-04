@@ -82,7 +82,10 @@ class DemoConfig:
     coarse_threshold_m: float = 1.50
     coarse_chunk_m: float = 0.25   # small steps: a big chunk overshoots when the
                                    # far-range distance is biased (2026-12-03)
-    coarse_max_chunks: int = 10
+    # SAFETY: a single coarse round may not drive blindly further than this.  On
+    # 2026-12-04 PM the robot drove 2.5 m on a drifting track and its arm brushed
+    # a table; capping the round forces a re-detect much sooner.
+    coarse_max_chunks: int = 4     # 4 x 0.25 m = 1.0 m per round
     # SAFETY (2026-12-03): autonomous far approach is OFF by default.  Two real
     # arm/desk contacts happened because (a) far distance is over-estimated ~1.4x
     # and (b) the coarse loop kept driving when the tracker lost the target.
@@ -268,10 +271,13 @@ def stage_coarse_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None
     steps = 0
     misses = 0
     for _ in range(cfg.coarse_max_chunks):
-        # check_growth=False: the servo loop turns between steps, which changes the
-        # apparent width without meaning the target was lost (the growth gate
-        # fired at 69->57 px mid-coarse on 2026-12-04 and aborted an on-target run).
-        width = env.measure_width(check_growth=False)
+        # Growth check is ON again, but with a loose ratio: a turn between steps
+        # legitimately changes the apparent width (that false stop was 17%), while
+        # a genuine drift shrinks it much more.  2026-12-04 PM: with the check
+        # disabled the tracker drifted onto the background and the robot drove
+        # 2.5 m until its left arm brushed a table edge -- which the robot cannot
+        # feel at all (no tactile sensing, the camera looks at the target).
+        width = env.measure_width(check_growth=True)
         if width is None:
             misses += 1
             if misses >= 2:

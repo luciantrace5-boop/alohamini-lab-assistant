@@ -45,9 +45,10 @@ LOOP_DT = 0.05  # 20 Hz control loop
 MAX_TRAVEL_M = 4.00      # SAFETY: hard cap on forward travel in one approach
 TRACKER_MIN_CONF = 0.20  # gradient-NCC confidence floor; see _init_tracker note
 MAX_BEARING_DEG = 20.0   # SAFETY: target drifting this far off-centre means stop
-WIDTH_DROP_RATIO = 0.65  # SAFETY: a 35% drop means we are following the wrong thing.
-                         # 0.85 was too tight: fixed-template NCC jitter of ~18%
-                         # (109->89 px) aborted several good runs on 2026-12-04.
+WIDTH_DROP_RATIO = 0.75  # SAFETY: a 25% width drop means we are following the wrong
+                         # thing.  Tuned between two real failures: 0.85 false-stopped
+                         # on a turn (69->57 px = 17%), while 0.65 let a genuine drift
+                         # through and the arm touched a table (2026-12-04 PM).
 
 
 class LiveEnv:
