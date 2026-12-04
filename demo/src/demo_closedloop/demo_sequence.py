@@ -183,10 +183,16 @@ def stage_search(env, cfg: DemoConfig, res: DemoResult) -> search_scan.Candidate
     for idx, target in enumerate(angles):
         delta = float(target) - heading
         if abs(delta) > 0.5:
+            print(f"  [search {idx + 1}/{len(angles)}] 转到 {target:+.0f}° ...", flush=True)
             env.turn_by(delta, settle_s=cfg.settle_s)
             heading = float(target)
+        else:
+            print(f"  [search {idx + 1}/{len(angles)}] 当前 {target:+.0f}° ...", flush=True)
         env.grab()
+        _t0 = env.now()
         found, bbox, conf = env.detect_scope()
+        print(f"  [search {idx + 1}/{len(angles)}] 识别完成 {env.now() - _t0:.1f}s "
+              f"found={found}", flush=True)
         if not found or bbox is None:
             continue
         width = float(bbox[2]) - float(bbox[0])
@@ -240,7 +246,10 @@ def stage_coarse_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None
     steps = 0
     misses = 0
     for _ in range(cfg.coarse_max_chunks):
-        width = env.measure_width()
+        # check_growth=False: the servo loop turns between steps, which changes the
+        # apparent width without meaning the target was lost (the growth gate
+        # fired at 69->57 px mid-coarse on 2026-12-04 and aborted an on-target run).
+        width = env.measure_width(check_growth=False)
         if width is None:
             misses += 1
             if misses >= 2:
@@ -252,6 +261,8 @@ def stage_coarse_approach(env, cfg: DemoConfig, res: DemoResult) -> float | None
         dist = env.width_to_distance(width)
         if dist is not None and dist <= cfg.coarse_threshold_m:
             break
+        print(f"  [coarse {steps + 1}] 估计 {dist if dist is None else round(dist, 2)} m，"
+              f"前进 {cfg.coarse_chunk_m * 100:.0f} cm ...", flush=True)
         # re-centre before each step (visual servoing)
         bearing = None
         if hasattr(env, "last_bearing"):
@@ -391,12 +402,29 @@ def stage_approach_width(env, cfg: DemoConfig, res: DemoResult) -> float | None:
     W = float(cfg.stop_width_px)
     steps = 0
     misses = 0
+    reanchors = 0
     last_w = None
     while env.now() - t0 < 90.0 and steps < 4000:
-        w = env.measure_width()
+        w = env.measure_width(0.15)
         if w is None:
             misses += 1
             if misses >= 3:
+                # Before giving up, re-acquire once from a fresh VLM detection.
+                # Without this the run stops short whenever the template degrades
+                # near the target (2026-12-04: stopped at 1.28 m, 48% of W_stop).
+                if reanchors < 2:
+                    foundN, bboxN, _cN = env.detect_scope()
+                    if foundN and bboxN is not None:
+                        try:
+                            env.tracker = None
+                        except Exception:
+                            pass
+                        reanchors += 1
+                        misses = 0
+                        res.log.append(StageLog("S2_approach", env.now() - t0,
+                                                f"重锚定第 {reanchors} 次，继续接近"))
+                        print(f"  [approach] 重锚定第 {reanchors} 次，继续", flush=True)
+                        continue
                 res.log.append(StageLog("S2_approach", env.now() - t0,
                                         "跟踪丢失，停止"))
                 break
@@ -412,9 +440,17 @@ def stage_approach_width(env, cfg: DemoConfig, res: DemoResult) -> float | None:
         bearing = None
         if hasattr(env, "last_bearing"):
             bearing = env.last_bearing()
-        if bearing is not None and abs(bearing) > cfg.servo_tol_deg:
+        # NOTE: do NOT re-centre on the scope here.  The robot has just been
+        # squared up to the DESK edge; turning toward the scope would undo that
+        # and make it approach diagonally, putting one arm near the table
+        # (observed 2026-12-04).  Only correct gross drift, to keep the target
+        # in frame.
+        if bearing is not None and abs(bearing) > max(15.0, cfg.servo_tol_deg):
             env.turn_by(bearing, settle_s=cfg.settle_s)
         ratio = last_w / W if W > 0 else 1.0
+        if steps % 5 == 0:
+            print(f"  [approach] 宽度 {last_w:.0f}/{W:.0f} px ({ratio * 100:.0f}%) "
+                  f"steps={steps}", flush=True)
         if ratio < 0.75:
             v = cfg.cruise_mps
         else:
@@ -457,10 +493,16 @@ def stage_confirm(env, cfg: DemoConfig, res: DemoResult) -> bool:
     return ok
 
 
-def stage_point(env, cfg: DemoConfig, bearing_deg: float, res: DemoResult) -> None:
+def stage_point(env, cfg: DemoConfig, bearing_deg: float | None, res: DemoResult) -> None:
     """S5: point at the target.  The arm itself is a later task; here the base
-    is aligned and a pointer callback records the commanded bearing."""
+    is aligned and a pointer callback records the commanded bearing.
+
+    `bearing_deg` may be None when the tracker supplied the final measurement and
+    the bearing was unavailable; treat that as "already centred" (0 deg).
+    """
     t0 = env.now()
+    if bearing_deg is None:
+        bearing_deg = 0.0
     env.point(bearing_deg)
     res.pointed_bearing_deg = bearing_deg
     res.log.append(StageLog("S5_point", env.now() - t0, f"bearing={bearing_deg:+.1f}"))
@@ -485,25 +527,29 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
         bearing = bearing_from_bbox(cand.bbox)
         stage_align(env, cfg, bearing, res)
 
-        # After aligning, measure again: the residual bearing is what we point at
-        # (and what proves the alignment worked).  If the VLM fails here we do NOT
-        # abort: `turn_by` has already re-anchored the tracker, so the approach
-        # can proceed on tracking alone (refusing here burned two attempts on
-        # 2026-12-03 because of a single VLM timeout).
-        found2, bbox2, _conf2 = env.detect_scope()
-        if not found2 or bbox2 is None:
-            res.log.append(StageLog("S2_align", env.now() - t_start,
-                                    "重识别失败，改用跟踪器继续（不放弃本轮）"))
-            bbox2 = None
+        bbox2 = cand.bbox
+        # Refresh the tracker on the NEW frame before reading its bearing: after
+        # turn_by() the cached bearing is from before the turn, and using it
+        # triggered a second (wrong) realign and burned every attempt
+        # (bug found on hardware 2026-12-04).  measure_width() is a few ms.
+        try:
+            env.measure_width()
+        except Exception:
+            pass
+        try:
+            residual = env.last_bearing()
+        except Exception:
+            residual = None
+        if residual is None:
             residual = 0.0
-        else:
-            residual = bearing_from_bbox(bbox2)
+        print(f"  [align] 已对准，残余 {residual:+.1f}°（跟踪器，省一次 VLM）", flush=True)
         if abs(residual) > cfg.align_tol_deg:
             stage_align(env, cfg, residual, res)
-            found3, bbox3, _conf3 = env.detect_scope()
-            residual = bearing_from_bbox(bbox3) if found3 else 999.0
-            if found3 and bbox3 is not None:
-                bbox2 = bbox3
+            try:
+                env.measure_width()
+                residual = env.last_bearing() or 0.0
+            except Exception:
+                residual = 0.0
         if abs(residual) > cfg.align_tol_deg:
             res.log.append(StageLog("S2_align", env.now() - t_start,
                                     f"方位仍偏 {residual:+.1f} deg > {cfg.align_tol_deg:.0f}，不前进"))
@@ -554,19 +600,25 @@ def run_demo(env, cfg: DemoConfig | None = None) -> DemoResult:
             res.log.append(StageLog("S2_square", env.now() - t_start,
                                     f"倾角仍 {tilt:+.1f} > {cfg.max_drive_tilt_deg:.0f}，不前进"))
             continue
-        foundS, bboxS, _confS = env.detect_scope()
-        if foundS and bboxS is not None:
-            bbox2 = bboxS
-            residual = bearing_from_bbox(bboxS)
-            d0 = env.width_to_distance(float(bboxS[2]) - float(bboxS[0]))
-        else:
-            # VLM failed again: fall back to the tracker.  Being square to the desk
-            # matters more than a fresh box; the tracker already followed us here.
-            w_t = env.measure_width()
-            d0 = env.width_to_distance(w_t)
-            residual = env.last_bearing() if hasattr(env, "last_bearing") else None
+        # Prefer the tracker here (instant) over another 5-20 s VLM call: it has
+        # been following the target through the whole approach, and every extra
+        # VLM call is time the robot appears "stuck" to a human watcher
+        # (measured 2026-12-04: 7 minutes of apparent inaction, almost all VLM).
+        w_t = env.measure_width(check_growth=False)
+        d0 = env.width_to_distance(w_t)
+        residual = env.last_bearing() if hasattr(env, "last_bearing") else None
+        if d0 is None:
+            foundS, bboxS, _confS = env.detect_scope()
+            if foundS and bboxS is not None:
+                bbox2 = bboxS
+                residual = bearing_from_bbox(bboxS)
+                d0 = env.width_to_distance(float(bboxS[2]) - float(bboxS[0]))
             res.log.append(StageLog("S2_square", env.now() - t_start,
-                                    f"重识别失败，用跟踪器继续（dist={d0}）"))
+                                    f"跟踪器无测量，改用 VLM（dist={d0}）"))
+        else:
+            res.log.append(StageLog("S2_square", env.now() - t_start,
+                                    f"用跟踪器测量 dist≈{d0}（省一次 VLM）"))
+        print(f"  [square] 测量完成 dist≈{d0}  剩余倾角 {tilt}", flush=True)
         # Being square to the desk wins over "scope perfectly centred": if the
         # scope sits off-centre on the desk, squaring leaves a few degrees of
         # bearing by definition, so allow a wider window here.
@@ -671,7 +723,7 @@ class SimEnv:
     def _target_distance(self) -> float:
         return math.hypot(self.target[0] - self.x, self.target[1] - self.y)
 
-    def measure_width(self) -> float | None:
+    def measure_width(self, min_spread: float = 0.04, check_growth: bool = True) -> float | None:
         """Apparent width in pixels, or None when the target is not in view."""
         if abs(self._target_bearing()) > FOV_DEG / 2.0:
             return None
@@ -837,7 +889,7 @@ def mode_selftest(argv: list[str]) -> int:
                 return True, (300.0, 180.0, 350.0, 220.0), 0.9   # ~3.25 m
             return super().detect_scope()
 
-        def measure_width(self):
+        def measure_width(self, min_spread: float = 0.04, check_growth: bool = True):
             if self.drives < 2:
                 return 50.0
             return super().measure_width()
@@ -859,7 +911,7 @@ def mode_selftest(argv: list[str]) -> int:
             super().__init__(target_bearing_deg=0.0, target_dist_m=1.20, model=model)
             self._w = 60.0
 
-        def measure_width(self):
+        def measure_width(self, min_spread: float = 0.04, check_growth: bool = True):
             return self._w
 
         def forward(self, v):

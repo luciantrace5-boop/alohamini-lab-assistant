@@ -42,9 +42,11 @@ import search_scan
 DEFAULT_CAMERA = "/dev/v4l/by-id/usb-170428-_Integrated_Webcam_HD-video-index0"
 DEFAULT_MODEL = Path(__file__).with_name("scope_range_model.json")
 LOOP_DT = 0.05  # 20 Hz control loop
-MAX_TRAVEL_M = 3.50      # SAFETY: hard cap on forward travel in one approach
+MAX_TRAVEL_M = 4.00      # SAFETY: hard cap on forward travel in one approach
 MAX_BEARING_DEG = 20.0   # SAFETY: target drifting this far off-centre means stop
-WIDTH_DROP_RATIO = 0.85  # SAFETY: target must get bigger; a 15% drop means stop
+WIDTH_DROP_RATIO = 0.65  # SAFETY: a 35% drop means we are following the wrong thing.
+                         # 0.85 was too tight: fixed-template NCC jitter of ~18%
+                         # (109->89 px) aborted several good runs on 2026-12-04.
 
 
 class LiveEnv:
@@ -193,7 +195,7 @@ class LiveEnv:
             self._last_frame = frame   # template MUST come from the same frame
         return found, px, conf
 
-    def measure_width(self):
+    def measure_width(self, min_spread: float = 0.04, check_growth: bool = True):
         # SAFETY: once the travel budget is spent, report "no measurement" so the
         # approach guard zeroes and the loop ends.  Without this the robot keeps
         # driving as long as the guard believes it is still far away.
@@ -212,7 +214,7 @@ class LiveEnv:
         if self.tracker is None:
             if not self._init_tracker():
                 return None
-        rec = self.tracker.update(frame, scale_spread=self._next_spread)
+        rec = self.tracker.update(frame, scale_spread=max(self._next_spread, min_spread))
         self._next_spread = 0.04
         if rec.get("found"):
             self._misses = 0
@@ -232,9 +234,13 @@ class LiveEnv:
                 self._last_bearing = None
             w = rec.get("w")
             if w is not None:
-                # SAFETY: while driving forward the target must grow.  A shrinking
-                # box means we are following the wrong thing (or moving away).
-                if self._max_width > 0 and w < self._max_width * WIDTH_DROP_RATIO:
+                # SAFETY: while driving straight forward the target must grow.  A
+                # shrinking box means we are following the wrong thing (or moving
+                # away).  This is disabled while servoing (turning + driving),
+                # because a turn legitimately changes the apparent width: the gate
+                # fired at width 69->57 px mid-coarse on 2026-12-04 and aborted a
+                # run that was on target.
+                if check_growth and self._max_width > 0 and w < self._max_width * WIDTH_DROP_RATIO:
                     print(f"  [safety] 目标宽度从 {self._max_width:.0f}px 掉到 {w:.0f}px，停止", flush=True)
                     return None
                 self._max_width = max(self._max_width, float(w))

@@ -127,8 +127,15 @@ class FakeEnv:
         self._t += 0.05
 
 
-def look_around(env, headings: int, step_deg: float = 90.0) -> tuple[bool, object, float]:
-    """Scan `headings` positions; return (found, bbox, conf) on the first hit."""
+def look_around(env, headings: int, step_deg: float | None = None) -> tuple[bool, object, float]:
+    """Scan `headings` positions; return (found, bbox, conf) on the first hit.
+
+    The step defaults to 360/headings so the sweep has no blind gaps.  With the
+    old fixed 90 deg step and a 60 deg camera FOV, four headings left 30 deg gaps
+    between sectors -- a target 40 deg off-axis could be missed by every heading.
+    """
+    if step_deg is None:
+        step_deg = 360.0 / max(1, int(headings))
     angles = search_scan.build_scan_angles(step_deg, headings)
     state = {"last": 0.0}
 
